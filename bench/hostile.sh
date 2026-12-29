@@ -34,6 +34,16 @@ tree; mkfifo t/.git;                              expect ".git is a named pipe" 
 tree; truncate -s 20G t/.git;                     expect ".git is a file of 20 GB" 0 "$both" grep t needle
 tree; echo 'gitdir: /dev' > t/.git;               expect ".git names /dev" 0 "$both" grep t needle
 
+# the repository's configuration is read to tell whether there is a repository
+tree; repo; { printf '[core]\n\tx = '; yes 'x\' | head -500000; } > t/.git/config
+expect "a value in .git/config continued over 500,000 lines" 0 "$both" grep t needle
+tree; repo; { printf '['; head -c 65536 /dev/zero | tr '\0' s; printf ']\n'; yes k | head -60000; } > t/.git/config
+expect "60,000 names in a section of .git/config with a name of 64 KiB" 0 "$both" grep t needle
+# only Linux has /proc, with files that are regular, of size 0 and without end
+if [ -r /proc/self/pagemap ]; then
+  tree; repo; ln -s /proc/self/pagemap t/.git/config; expect ".git/config is an endless file of /proc" 0 "$both" grep t needle
+fi
+
 tree; repo; echo '!.git*' > t/.gitignore; echo needle > t/.git/config
 expect "a rule asks for the repository's own folder" 0 "2 matching lines in 2 files (3 of 3" grep t needle
 

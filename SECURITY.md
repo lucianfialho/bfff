@@ -23,7 +23,7 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 ## What bfff does about hostile trees
 
 - `package.blood` limits the program to files, environment variables, its own output and threads. If its Blood code tried to use the network or start a process, it would not compile.
-- Symbolic links are not followed, neither to folders nor to files. The one exception is `.git`: a link, or a `gitdir:` file, can name a repository elsewhere, and its ignore rules are then read.
+- Symbolic links are not followed, neither to folders nor to files: nothing behind a link is listed or searched. What bfff reads for itself can lie behind one: ignore files, and `.git` with the files in a repository that bfff reads. Such a link, or a `gitdir:` file, can name a place anywhere on the machine. What is read there is not printed.
 - Files are opened without blocking and checked to be regular files, so a named pipe cannot hang a search.
 - `find` and `grep` print control characters in names and lines as `\xNN`.
 - Files over 10 MiB are not searched. To tell while listing whether a file is binary, bfff reads at most 4 KiB, and only of `.blp` files.

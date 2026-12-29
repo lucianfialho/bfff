@@ -4,9 +4,9 @@
 The trees have nested ignore files, repositories (plain, nested, linked worktrees, submodules,
 broken ones, Jujutsu workspaces), the user's own ignore file in every place git's configuration can name, hidden
 files, links and binary names; the current directory and the thread count vary. Some trees have
-folders under Library that fff leaves out on macOS, or a root typed there in another letter case. In
-every tree, a search that looks up sizes and times late must also find what a search of the complete
-index finds.
+folders under Library that fff leaves out on macOS, a chain of folders past macOS's path limit, or a
+root typed there in another letter case. In every tree, a search that looks up sizes and times late
+must also find what a search of the complete index finds.
 
     bench/fuzz_index.py FFFREF BFFF [SEED [COUNT]]
 """
@@ -40,7 +40,10 @@ def repo(d):
     if link:
         real = os.path.join(home, "gits", str(rng.random())); g = real
         if not module: g = real + "/main/.git"
-    if aside: real = os.path.join(home, "gits", str(rng.random())); os.makedirs(real); os.symlink(real, g)
+    if aside:
+        real = os.path.join(home, "gits", str(rng.random()))
+        if more.random() < 0.5: real = more.choice([d + ".store", os.path.join(d, "store")])  # beside the folder or in it
+        os.makedirs(real); os.symlink(real, g)
     for p in ("info", "objects/pack", "objects/info", "refs/heads", "refs/tags"): os.makedirs(os.path.join(g, p))
     open(os.path.join(g, "HEAD"), "w").write("ref: refs/heads/main\n")
     open(os.path.join(g, "config"), "w").write("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" + ("\tworktree = " + d + "\n" if link and module else ""))
@@ -49,12 +52,33 @@ def repo(d):
         open(os.path.join(d, ".git"), "w").write("gitdir: " + w + "\n")
     if link and module: open(os.path.join(d, ".git"), "w").write("gitdir: " + rng.choice([real, os.path.relpath(real, d)]) + "\n")
     elif rng.random() < 0.6: open(os.path.join(g, "info", "exclude"), "w").write("\n".join(rng.sample(RULES, 2)) + "\n")
+def deep(d):
+    """A chain of folders that ends just short of 1,023 bytes, where macOS's paths do, with files and
+    ignore files on both sides of that. Made through descriptors: longer paths do not open there."""
+    n, end = len(os.fsencode(os.path.realpath(d))), 1023 - more.randrange(0, 12)
+    at = os.open(d, os.O_RDONLY)
+    def down(name):
+        nonlocal at
+        os.mkdir(name, dir_fd=at); at, up = os.open(name, os.O_RDONLY, dir_fd=at), at; os.close(up)
+    def put(name, text):
+        h = os.open(name, os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=at); os.write(h, text); os.close(h)
+        os.utime(name, (1700000000, 1700000000), dir_fd=at)
+    while n + 1 < end:
+        name = "q" * min(end - n - 1, 100); down(name); n += 1 + len(name)
+    def fill_end(room):
+        for f in more.sample(FILES, more.randrange(1, 5)) + ["f" * k for k in (room - 1, room) if 0 < k < 256]:
+            put(f, b"x\n")
+        for ig in (".ignore", ".gitignore"):
+            if more.random() < 0.4: put(ig, ("\n".join(more.sample(RULES + ["f*"], 2)) + "\n").encode())
+    fill_end(1023 - n)
+    name = "s" * more.randrange(1, 12); down(name); fill_end(1023 - n - 1 - len(name)); os.close(at)
 def extras(dirs):
     """What a Mac has and the trees above do not."""
     if more.random() < 0.25:
         under = more.choice(["Application Support", "Caches", "Containers", "Logs", "Developer", "Developer/CoreSimulator", "Fonts"])
         d = os.path.join(more.choice(dirs), "Library", under); os.makedirs(d, exist_ok=True)
         open(os.path.join(d, more.choice(FILES)), "w").write("x\n")
+    if more.random() < 0.15: deep(more.choice(dirs))
 def index(tool, root, threads, cwd):
     p = subprocess.run([tool, "index", root], capture_output=True, cwd=cwd, env=dict({k: v for k, v in os.environ.items() if k != "XDG_CONFIG_HOME"}, HOME=home, **extra, BLOOD_THREADS=str(threads)))
     return p.stdout if p.returncode == 0 else b"exit %d: " % p.returncode + p.stderr[:300]

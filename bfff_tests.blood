@@ -892,6 +892,118 @@ test "a linked worktree is a repository only where its record says that it is" {
     }
 }
 
+/// What `parse_config` notes of `text`; `.None` where libgit2 would give up on it.
+priv fn config_of(text: str) -> Option<RepoConfig> {
+    let cfg = RepoConfig.new()
+    let bytes: [u8] = text
+    if !parse_config(bytes, mut cfg) { return .None }
+    .Some(cfg)
+}
+
+priv fn written(value: Option<Option<str>>) -> str {
+    match value {
+        .None => "unset",
+        .Some(.None) => "no value",
+        .Some(.Some(v)) => "=$v",
+    }
+}
+
+test "git's configuration, as far as it decides what a repository is" {
+    let all = config_of("[Core]\n\tRepositoryFormatVersion = 1 ; c\n\tbare\n[core \"x\"]\n\tbare = false\n[core] worktree = \"../a # b\" # c\n")
+    assert all is .Some(c) && written(c.version) == "=1" && written(c.bare) == "no value" && written(c.worktree) == "=../a # b" && !c.unknown
+    assert truth("Yes") == Option.Some(true) && truth("") == Option.Some(false) && truth("maybe") == Option.None
+    assert integer(" 0x1") == Option.Some(1i64) && integer("-2147483648") == Option.Some(-2147483648i64) && integer("2g") == Option.None
+
+    // each as libgit2 reads it: the name in `[core]`, the text, and the value of that name
+    let read: Vec<(str, str, str)> = [
+        // the `=` belongs to the comment
+        ("bare", "bare # not = false\n", "no value"),
+        ("bare", "[x] [core]\nbare\n", "no value"),
+        ("bare", "[core] [x]\nbare = true\n", "unset"),
+        ("bare", "bare = true", "=true"),
+        // a backslash carries the value on, through comments and blank lines, to the end of the file
+        ("bare", "bare = tr\\\nue\n", "=true"),
+        ("bare", "bare = tr\\\n# c\n\nue\n", "=true"),
+        ("bare", "bare = true\\", "=true"),
+        ("bare", "bare = true\\\n", "=true"),
+        ("bare", "bare = a \\\n b \\\n\t; c\n\n\nbare = false\n", "=a  b bare = false"),
+        ("worktree", "worktree = \\\n", "="),
+        ("worktree", "worktree\n", "no value"),
+        ("worktree", "worktree = a\\\n#\n", "=a"),
+        ("worktree", "worktree = \"a \" \n", "=a "),
+        ("worktree", "worktree = a\\tb\\\\c\\\"d\n", "=a\tb\\c\"d"),
+        ("version", "repositoryformatversion = \" 0\"\n", "= 0"),
+    ]
+    for (name, text, want) in read {
+        let text = if text.starts_with("[") { text.clone() } else { "[core]\n$text" }
+        let got = config_of(text)
+        assert got is .Some(c) && written(if name == "bare" { c.bare.clone() } else if name == "worktree" { c.worktree.clone() } else { c.version.clone() }) == want
+    }
+    // what libgit2 does not parse, so that it opens no repository
+    let refused: [str; 12] = [
+        "[core ]\n", "[core\n", "[]\n", "[core \"a\\\"]\n", "[core \"a\" ]\n", "[core]\n_x = 1\n", "[core]\na b\n",
+        "[core]\nx = \\q\n", "[core]\nx = a\\\nb\\q\n", "\u{c}\n", "[core] .\n", "[core]\n= 1\n",
+    ]
+    for text in refused { assert config_of(text) is .None }
+    // a blank line of another kind, a byte order mark, and an empty file for one that starts with a NUL
+    assert config_of(" \u{c}\n\r\n\u{feff}") is .None
+    assert config_of("\u{feff}[core]\n\r\n \u{c}\n") is .Some(_)
+    assert config_of("\u{0}[core ]\n") is .Some(_)
+    // extensions
+    let known = config_of("[extensions]\nnoop\npreciousObjects = 1\nrelativeworktrees\nworktreeConfig = on\nobjectFormat = sha1\n")
+    assert known is .Some(c) && !c.unknown && written(c.worktreeconfig) == "=on" && written(c.objectformat) == "=sha1"
+    let others: [str; 5] = ["[extensions]\nfoo\n", "[extensions \"noop\"]\nx = 1\n", "[extensions.noop]\nx = 1\n", "[extensions \"\"]\nnoop\n", "[Extensions.a \"b\"]\nc\n"]
+    for text in others { assert config_of(text) is .Some(c) && c.unknown }
+}
+
+test "repositories that libgit2 does or does not take to hold the root" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bfff-test")
+        let made = "/tmp/bfff-test-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(made)?
+        let top = std.sys.Fs.resolve(made)?
+        let files: Vec<(str, str)> = [
+            // `git init --separate-git-dir`: without `core.worktree` the store's folder is the working folder
+            ("store/r/HEAD", "x"), ("store/r/objects/x", "x"), ("store/r/refs/x", "x"), ("apart/.git", "gitdir: $top/store/r\n"),
+            ("bare/.git/HEAD", "x"), ("bare/.git/objects/x", "x"), ("bare/.git/refs/x", "x"), ("bare/.git/config", "[core]\n\tbare = true\n"),
+            ("plain/.git/HEAD", "x"), ("plain/.git/objects/x", "x"), ("plain/.git/refs/x", "x"),
+            // a `.git` file that leads nowhere ends the search, also inside a repository
+            ("plain/lost/.git", "gitdir: $top/gone\n"),
+            ("apart/.hidden", "x"), ("bare/.hidden", "x"), ("plain/.hidden", "x"), ("plain/lost/.hidden", "x"),
+            // `.git` is a symbolic link, to a folder in the working folder or to a `.git` file
+            ("kept/real/HEAD", "x"), ("kept/real/objects/x", "x"), ("kept/real/refs/x", "x"), ("kept/.hidden", "x"),
+            ("store/t/HEAD", "x"), ("store/t/objects/x", "x"), ("store/t/refs/x", "x"), ("store/t/config", "[core]\n\tworktree = ../../tied\n"),
+            ("tied/file", "gitdir: $top/store/t\n"), ("tied/.hidden", "x"),
+            // a link to a folder gives the working folder: the one that holds it
+            ("beside.git/HEAD", "x"), ("beside.git/objects/x", "x"), ("beside.git/refs/x", "x"), ("beside/.hidden", "x"),
+            ("other/away.git/HEAD", "x"), ("other/away.git/objects/x", "x"), ("other/away.git/refs/x", "x"), ("away/.hidden", "x"),
+        ]
+        for (path, text) in files {
+            let full = "$top/$path"
+            std.sys.Fs.make_dir_all(std.path.parent(full) catch { NotFound { .. } => "/" })?
+            let bytes: [u8] = text
+            std.sys.Fs.write_atomic(full, std.slice.to_vec(bytes))?
+        }
+        std.sys.Fs.symlink("real", "$top/kept/.git")?
+        std.sys.Fs.symlink("file", "$top/tied/.git")?
+        std.sys.Fs.symlink("../beside.git", "$top/beside/.git")?
+        std.sys.Fs.symlink("../other/away.git", "$top/away/.git")?
+        // dotfiles are listed in a repository only
+        assert Index.build("$top/plain")?.count() == 2
+        assert Index.build("$top/apart")?.count() == 0
+        assert Index.build("$top/bare")?.count() == 0
+        assert Index.build("$top/plain/lost")?.count() == 0
+        assert Index.build("$top/kept")?.count() == 4
+        assert Index.build("$top/tied")?.count() == 2
+        assert Index.build("$top/beside")?.count() == 1
+        assert Index.build("$top/away")?.count() == 0
+        // fff takes no file from inside a `.git` folder, also when that is the root
+        assert Index.build("$top/plain/.git")?.count() == 0
+        assert Index.build("$top/plain/.git/refs")?.count() == 0
+        std.sys.Fs.remove_tree(made)?
+    }
+}
+
 /// A new folder for a test, by its resolved path.
 priv fn test_folder() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let (pid, nonce) = std.sys.Fs.temp_seed("bfff-test")
@@ -965,6 +1077,7 @@ test "a root typed in another letter case or Unicode form is taken as it is stor
             let asked: Vec<str> = ["$top/proj/é", "$top/Proj/e\u{301}"]
             for root in asked { assert paths_of(Index.build(root)?) == ["a"] }
             assert Index.build("$top/work")?.count() == 1
+            assert Index.build("$top/main/.GIT")?.count() == 0
         }
         if std.sys.Fs.exists("/System/Volumes/Data$top")? {
             assert Index.build("/System/Volumes/Data$top/There")?.count() == 1
@@ -1034,6 +1147,112 @@ test "near the path limit, what libgit2 and fff cannot open does not count" {
         assert got[1][from..got[1].len()] == "$no_exclude/x"
         assert got[2][from..got[2].len()] == "$no_gitignore/x"
         std.os.rename(deep, "$top/made")?
+
+        // the root's own repository. libgit2 reads `info/grafts` as it opens a `.git` folder,
+        // asks for `objects/`, slash included, of a `.git` link, and gives up if the configuration
+        // asks for a `config.worktree` whose path is too long
+        write_files(top, [("store/HEAD", "x"), ("store/objects/x", "x"), ("store/refs/x", "x")])?
+        let own = "[extensions]\n\tworktreeconfig = true\n"
+        for (len, linked, config, found) in [
+            (max - 17, false, "", true), (max - 16, false, "", false), (max - 14, true, "", true), (max - 13, true, "", false),
+            (max - 21, false, own.clone(), true), (max - 20, false, own.clone(), false),
+        ] {
+            let made = "$top/root"
+            if linked {
+                std.sys.Fs.make_dir_all(made)?
+                std.sys.Fs.symlink("$top/store", "$made/.git")?
+            } else {
+                write_files(made, [(".git/HEAD", "x"), (".git/objects/x", "x"), (".git/refs/x", "x"), (".git/config", config.clone())])?
+            }
+            let root = long_path(top, len)?
+            std.os.rename(made, root)?
+            assert Index.build(root)?.git == found
+            std.os.rename(root, made)?
+            std.sys.Fs.remove_tree(made)?
+        }
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+test "files are opened by a root that reaches what fff reaches, however it was typed" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let top = test_folder()?
+        let max = system_limit()
+        let long_name = "b".repeat(20)
+        write_files(top, [("p/a.txt", "needle\n"), ("made/a", "x"), ("made/$long_name", "x")])?
+        // a root typed much longer than it is: the paths of its files would be too long to open
+        let typed = "$top/p${"/.".repeat((max - 3 - top.len() - 2) / 2)}"
+        let ix = Index.build(typed)?
+        let cache = ContentCache.none(ix)
+        let reader = Reader.new(ix)
+        let r = grep(ix, mut cache, Query.parse("needle", true), GrepOptions { page_limit: 10, max_matches_per_file: 0, threads: 1 }, mut reader)
+        ContentCache.close(move cache)
+        assert r.lines.matches.len() == 1
+        // the other way round: a short link to a folder with a file past the limit. A short or
+        // relative root must not open what fff, which uses the resolved one, cannot
+        let deep = long_path(top, max - 10)?
+        std.os.rename("$top/made", deep)?
+        std.sys.Fs.symlink(deep, "$top/short")?
+        let listing = Index.list("$top/short")?
+        assert listing.root == deep
+        for i in 0..listing.count() {
+            // no time, and not indexable, for the one that is out of reach
+            let fits = std.bytes.eq(listing.path(i.to_u32()), "a")
+            assert listing.look_up(i.to_u32()) is .Some(seen) && (seen.0 > 0) == fits && seen.1 == fits
+        }
+        std.os.rename(deep, "$top/made")?
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+test "a `commondir` or a record that libgit2 cannot follow ends the search" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let top = test_folder()?
+        write_files(top, [
+            // any folder with a `commondir` that leads nowhere, also one that is no repository
+            ("r/.git/HEAD", "x"), ("r/.git/objects/x", "x"), ("r/.git/refs/x", "x"),
+            ("r/odd/commondir", "nowhere\n"), ("r/odd/.hidden", "x"),
+            // without `./` or `../` it is read from the current folder, not from the repository
+            ("c/.git/HEAD", "x"), ("c/.git/commondir", "bfff-test-common\n"),
+            ("c/.git/bfff-test-common/objects/x", "x"), ("c/.git/bfff-test-common/refs/x", "x"), ("c/.hidden", "x"),
+            ("d/.git/HEAD", "x"), ("d/.git/commondir", "./common\n"),
+            ("d/.git/common/objects/x", "x"), ("d/.git/common/refs/x", "x"), ("d/.hidden", "x"),
+            // the record of any repository, linked worktree or not, has to be one that can be looked up
+            ("e/.git/HEAD", "x"), ("e/.git/objects/x", "x"), ("e/.git/refs/x", "x"), ("e/.git/gitdir", "$top/e/.hidden/\n"), ("e/.hidden", "x"),
+            ("f/.git/HEAD", "x"), ("f/.git/objects/x", "x"), ("f/.git/refs/x", "x"),
+            ("f/.git/gitdir", "$top${"/.".repeat(system_limit() / 2 + 1)}\n"), ("f/.hidden", "x"),
+        ])?
+        assert Index.build("$top/r")?.count() == 2
+        assert Index.build("$top/r/odd")?.count() == 1
+        assert Index.build("$top/c")?.count() == 0
+        assert Index.build("$top/d")?.count() == 1
+        assert Index.build("$top/e")?.count() == 0
+        assert Index.build("$top/f")?.count() == 0
+        std.sys.Fs.remove_tree(top)?
+    }
+}
+
+// Linux's `realpath(3)` takes paths of any length, and no file that is named with a slash
+@target(os: "macos")
+test "the paths that libgit2 resolves follow macOS's `realpath(3)`" {
+    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let top = test_folder()?
+        // more than the 1,024 bytes it takes, for a place that is near
+        let pad = "./".repeat(520)
+        write_files(top, [
+            ("store/HEAD", "x"), ("store/objects/x", "x"), ("store/refs/x", "x"),
+            ("a/.git", "gitdir: $pad../store\n"), ("a/.hidden", "x"),
+            ("near/.git", "gitdir: ./../store\n"), ("near/.hidden", "x"),
+            ("b/.git/HEAD", "x"), ("b/.git/objects/x", "x"), ("b/.git/refs/x", "x"),
+            ("b/.git/config", "[core]\n\tworktree = $pad..\n"), ("b/.hidden", "x"),
+            // a file named with a slash is resolved; it holds no repository, so the search goes on
+            ("o/.git/HEAD", "x"), ("o/.git/objects/x", "x"), ("o/.git/refs/x", "x"),
+            ("o/c/f", "x"), ("o/c/commondir", "$top/o/c/f/\n"), ("o/c/.hidden", "x"),
+        ])?
+        assert Index.build("$top/a")?.count() == 0
+        assert Index.build("$top/near")?.count() == 1
+        assert Index.build("$top/b")?.count() == 0
+        assert Index.build("$top/o/c")?.count() == 3
         std.sys.Fs.remove_tree(top)?
     }
 }

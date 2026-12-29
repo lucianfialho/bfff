@@ -134,12 +134,18 @@ priv fn WalkPart.add_folder(mut p: WalkPart, path: [u8], name: [u8]) -> u32 {
     (p.folders.len() - 1).to_u32()
 }
 
+/// What the system says of `path`, or of what it leads to if it is a symbolic link.
+priv fn stat_followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .Symlink) { return .Some(st) }
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(std.sys.Fs.stat(target) catch { std.sys.IoError { .. } => return .None })
+}
+
 /// What `path` is after following it if it is a symbolic link.
 priv fn followed(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
-    if !(st.kind is .Symlink) { return .Some(st.kind) }
-    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
-    .Some((std.sys.Fs.stat(target) catch { std.sys.IoError { .. } => return .None }).kind)
+    let .Some(st) = stat_followed(path) else { return .None }
+    .Some(st.kind)
 }
 
 /// What makes `dir` a repository in the eyes of the `ignore` crate, which then applies git's rules: a
@@ -485,11 +491,28 @@ fn Index.cmp_paths(ix: Index, a: u32, b: u32) -> Ordering {
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
 
-/// The text of the file at `path`, if it is a short one.
+/// The bytes of the file at `path`, or of the one that a link there leads to, if it is a regular
+/// one of at most `most` bytes. It reads as many as the file had, as libgit2 does, so that one that
+/// never ends, as in `/proc`, cannot fill the memory.
+priv fn short_file(path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(st) = stat_followed(path) else { return .None }
+    if !(st.kind is .File) || st.len > most { return .None }
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)
+    let fd = match move opened {
+        .Ok(fd) => fd,
+        .Err(_) => return .None,
+    }
+    let data = std.bytes.Bytes.with_capacity(st.len)
+    let got = try std.sys.Fs.read_at(fd, 0, st.len, mut data)
+    std.sys.Fs.close_quiet(move fd)
+    if !got.is_ok() || data.len() != st.len { return .None }
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+/// The text of the file that a `.git` file, a `commondir` or a record is, if it is a short one.
 priv fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
-    if !(st.kind is .File) || st.len > 65536 { return .None }
-    .Some(std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None })
+    let .Some(data) = short_file(path, 65536) else { return .None }
+    .Some(std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .None })
 }
 
 /// The folder that the `.git` file at `path` names, as written there.
@@ -497,36 +520,6 @@ priv fn named_by(path: str) -> Option<str> needs { std.sys.Fs } {
     let text = small_text(path) ?? ""
     if !text.starts_with("gitdir:") { return .None }
     .Some(text[7..text.len()].trim().clone())
-}
-
-/// Whether libgit2 would open `dir`'s `.git`: a folder with the parts every repository has, or
-/// the file of a linked worktree or a submodule, which names such a folder.
-priv fn has_repository(dir: str) -> bool needs { std.sys.Fs } {
-    let git = std.path.join(dir, ".git")
-    let st = std.sys.Fs.stat(git) catch { std.sys.IoError { .. } => return false }
-    if st.kind is .Dir {
-        return exists(std.path.join(git, "HEAD")) && exists(std.path.join(git, "objects")) && exists(std.path.join(git, "refs"))
-    }
-    if named_by(git) is .Some(named) { return exists(std.path.join(std.path.join(dir, named), "HEAD")) }
-    false
-}
-
-/// For a linked worktree, the folder that libgit2 takes for its working folder: the one that holds
-/// the path which its repository, the resolved folder `gitdir`, has on record for the worktree's
-/// `.git`. That record is taken as written: a symbolic link in it is not followed, and it may well be
-/// out of date after a move. `.None` if `gitdir` is not a linked worktree's.
-priv fn worktree_folder(gitdir: str) -> Option<str> needs { std.sys.Fs } {
-    let common = small_text(std.path.join(gitdir, "commondir")) ?? ""
-    if common.len() == 0 { return .None }
-    let shared = std.sys.Fs.resolve(std.path.join(gitdir, std.text.trim_end(common))) catch { std.sys.IoError { .. } => return .None }
-    if shared == gitdir { return .None }
-    if !exists(std.path.join(gitdir, "gitdir")) { return .None }
-    let text = std.text.trim_end(small_text(std.path.join(gitdir, "gitdir")) ?? "")
-    // an empty record names no folder, so nothing lies in it
-    if text.len() == 0 { return .Some("") }
-    let path = if text.starts_with("/") { text } else { std.path.normalize(std.path.join(gitdir, text)) }
-    let work = std.path.parent(path) catch { NotFound { .. } => return .Some("") }
-    .Some(work)
 }
 
 /// The names along a path, without the empty ones and `.`.
@@ -549,39 +542,394 @@ priv fn lies_in(path: str, folder: str) -> bool {
     true
 }
 
-/// Whether `root` lies in the working folder of the repository found in `dir`; both are resolved
-/// paths. As in libgit2, a linked worktree's working folder is the one its repository has on record,
-/// and a `.git` that is a symbolic link works in the folder that holds what it leads to.
-priv fn works_in(dir: str, root: str) -> bool needs { std.sys.Fs } {
-    let git = std.path.join(dir, ".git")
-    let target = std.sys.Fs.resolve(git) catch { std.sys.IoError { .. } => return false }
-    let st = std.sys.Fs.stat(target) catch { std.sys.IoError { .. } => return false }
-    let folder = st.kind is .Dir
-    // the repository itself: what `.git` leads to, or the folder that a `.git` file names
-    let gitdir = as_stored(if folder { target.clone() } else {
-        std.sys.Fs.resolve(std.path.join(dir, named_by(target) ?? "")) catch { std.sys.IoError { .. } => return false }
-    })
-    if worktree_folder(gitdir) is .Some(work) { return lies_in(root, work) }
-    if !folder || target == git { return true }
-    let work = std.path.parent(gitdir) catch { NotFound { .. } => return false }
+priv fn folder_at(path: str) -> bool needs { std.sys.Fs } { followed(path) is .Some(.Dir) }
+priv fn file_at(path: str) -> bool needs { std.sys.Fs } { followed(path) is .Some(.File) }
+
+/// git's reading of an integer: blanks before it, `0x` for base 16, a leading `0` for base 8, and
+/// a `k`, `m` or `g` for a power of 1024.
+priv fn integer(value: str) -> Option<i64> {
+    let v = std.text.ascii_lower_str(value)
+    let at = 0u64
+    while at < v.len() && is_space(v.byte(at)) { at += 1 }
+    let negative = at < v.len() && v.byte(at) == '-'
+    if at < v.len() && (v.byte(at) == '-' || v.byte(at) == '+') { at += 1 }
+    let base = 10i64
+    if v.len() > at + 2 && v.byte(at) == '0' && v.byte(at + 1) == 'x' {
+        base = 16
+        at += 2
+    } else if v.len() > at && v.byte(at) == '0' {
+        base = 8
+    }
+    let (n, digits) = (0i64, 0u64)
+    while at < v.len() {
+        let b = v.byte(at)
+        let d = if b >= '0' && b <= '9' { (b - '0').to_i64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_i64() + 10 } else { 99 }
+        if d >= base { break }
+        if n > 2147483647 { return .None }
+        n = n * base + d
+        digits += 1
+        at += 1
+    }
+    if digits == 0 { return .None }
+    if at < v.len() {
+        let b = v.byte(at)
+        let scale = if b == 'k' { 1024i64 } else if b == 'm' { 1048576i64 } else if b == 'g' { 1073741824i64 } else { 0i64 }
+        if scale == 0 || at + 1 != v.len() || n > 2147483647 { return .None }
+        n = n * scale
+    }
+    // libgit2 reads these as 32-bit
+    if negative { n = -n }
+    if n > 2147483647 || n < -2147483648 { return .None }
+    .Some(n)
+}
+
+/// git's reading of a boolean. `.None` for what is none, which libgit2 takes as an error.
+priv fn truth(value: str) -> Option<bool> {
+    let v = std.text.ascii_lower_str(value)
+    if v == "true" || v == "yes" || v == "on" { return .Some(true) }
+    if v == "false" || v == "no" || v == "off" || v == "" { return .Some(false) }
+    if integer(v) is .Some(n) { return .Some(n != 0) }
+    .None
+}
+
+/// A boolean setting: `unset` if the name is not set, true for a name without a value.
+priv fn flag(set: Option<Option<str>>, unset: bool) -> Option<bool> {
+    match set {
+        .None => .Some(unset),
+        .Some(.None) => .Some(true),
+        .Some(.Some(value)) => truth(value),
+    }
+}
+
+/// What a repository's configuration says about whether libgit2 opens it, and where its working
+/// folder is. Of each name the last value counts; `.Some(.None)` is a name without `=`.
+priv struct RepoConfig {
+    bare: Option<Option<str>>
+    worktree: Option<Option<str>>
+    version: Option<Option<str>>
+    worktreeconfig: Option<Option<str>>
+    objectformat: Option<Option<str>>
+    /// Whether it sets an extension that libgit2 does not know.
+    unknown: bool
+}
+
+fn RepoConfig.new() -> RepoConfig { RepoConfig { bare: .None, worktree: .None, version: .None, worktreeconfig: .None, objectformat: .None, unknown: false } }
+
+@derive(Copy)
+priv enum Section {
+    Core
+    Extensions
+    /// `extensions.x` or `[extensions "x"]`: all that is set there are extensions libgit2 does not know.
+    Extension
+    Other
+}
+
+priv fn RepoConfig.note(mut cfg: RepoConfig, section: Section, written: [u8], move value: Option<str>) {
+    if section is .Other { return }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(written))
+    if section is .Core {
+        if name == "bare" { cfg.bare = .Some(value) }
+        else if name == "worktree" { cfg.worktree = .Some(value) }
+        else if name == "repositoryformatversion" { cfg.version = .Some(value) }
+    } else if section is .Extension {
+        cfg.unknown = true
+    } else if name == "worktreeconfig" {
+        cfg.worktreeconfig = .Some(value)
+    } else if name == "objectformat" {
+        cfg.objectformat = .Some(value)
+    } else if !(name == "noop" || name == "preciousobjects" || name == "relativeworktrees") {
+        cfg.unknown = true
+    }
+}
+
+priv fn in_name(b: u8) -> bool { is_lower(lower(b)) || is_digit(b) || b == '-' }
+
+/// libgit2's `parse_section_header` for the header that starts at `text[at]`, in a line that ends at
+/// `end`: the section, and where the line goes on. `.None` where libgit2 gives up.
+priv fn read_header(text: [u8], at: u64, end: u64) -> Option<(Section, u64)> {
+    let i = at + 1
+    let name: Vec<u8> = []
+    let quoted = false
+    while true {
+        if i >= end { return .None }
+        let b = text[i]
+        if is_space(b) {
+            quoted = true
+            break
+        }
+        if !(in_name(b) || b == '.') { return .None }
+        name.push(lower(b))
+        i += 1
+        if i < end && text[i] == ']' { break }
+    }
+    if quoted {
+        // `[base "subsection"]`: up to the first quote without a backslash before it
+        while i < end && is_space(text[i]) { i += 1 }
+        if i >= end || text[i] != '"' { return .None }
+        i += 1
+        while i < end && text[i] != 0u8 && text[i] != '"' {
+            if text[i] == '\\' {
+                i += 1
+                if i >= end || text[i] == 0u8 { return .None }
+            }
+            i += 1
+        }
+        if i + 1 >= end || text[i] != '"' || text[i + 1] != ']' { return .None }
+        i += 1
+    }
+    let base = std.text.from_utf8_lossy(name)
+    let section = if base == "extensions" {
+        if quoted { Section.Extension } else { Section.Extensions }
+    } else if base.starts_with("extensions.") {
+        Section.Extension
+    } else if base == "core" && !quoted {
+        Section.Core
+    } else {
+        Section.Other
+    }
+    .Some((section, i + 1))
+}
+
+/// libgit2's `strip_comments` on the line that ends at `to`, from `from` on: where its text ends,
+/// without a comment and the blanks before it, and how many quotes there are with the `open` ones of
+/// the lines before.
+priv fn strip_comments(text: [u8], from: u64, to: u64, open: u64) -> (u64, u64) {
+    let (at, quotes, slashes) = (from, open, 0u64)
+    while at < to && text[at] != 0u8 {
+        let b = text[at]
+        if b == '"' && (at == from || text[at - 1] != '\\') { quotes += 1 }
+        if (b == '#' || b == ';') && quotes % 2 == 0 && slashes % 2 == 0 { break }
+        slashes = if b == '\\' { slashes + 1 } else { 0 }
+        at += 1
+    }
+    while at > from && is_space(text[at - 1]) { at -= 1 }
+    (at, quotes)
+}
+
+/// libgit2's `unescape_line`: appends `text[from..to]` to `out`, without its quotes and with its
+/// escapes read. Whether the value runs on in the next line; `.None` for an unknown escape.
+priv fn unescape(text: [u8], from: u64, to: u64, mut out: Vec<u8>) -> Option<bool> {
+    let at = from
+    while at < to {
+        let b = text[at]
+        if b == '\\' {
+            at += 1
+            if at == to { return .Some(true) }
+            let e = text[at]
+            if e == 'n' { out.push('\n') }
+            else if e == 't' { out.push('\t') }
+            else if e == 'b' { out.push(8u8) }
+            else if e == '"' || e == '\\' { out.push(e) }
+            else { return .None }
+        } else if b != '"' {
+            out.push(b)
+        }
+        at += 1
+    }
+    .Some(false)
+}
+
+/// Notes in `cfg` what a configuration file sets, read as libgit2 1.9 reads it (`config_parse.c`),
+/// in time linear in its length. `false` where libgit2 gives up on the file, and with it on the
+/// repository. `include.path` is not followed.
+priv fn parse_config(text: [u8], mut cfg: RepoConfig) -> bool {
+    let n = text.len()
+    // libgit2 takes a file that starts with a NUL for an empty one
+    if n == 0 || text[0] == 0u8 { return true }
+    let marked = n >= 3 && text[0] == 0xEFu8 && text[1] == 0xBBu8 && text[2] == 0xBFu8
+    let pos = if marked { 3u64 } else { 0u64 }
+    // where the line that `pos` is in ends, its newline included
+    let end = pos
+    let section = Section.Other
+    let value: Vec<u8> = []
+    while pos < n {
+        if pos >= end { end = std.num.min(std.bytes.find_byte(text, pos, n, '\n') + 1, n) }
+        let at = pos
+        while at < end && is_space(text[at]) { at += 1 }
+        if at == end {
+            // a blank line, except that libgit2 reads a vertical tab or a form feed there as a name
+            if text[pos] == 11u8 || text[pos] == 12u8 { return false }
+        } else if text[at] == '[' {
+            let .Some(header) = read_header(text, at, end) else { return false }
+            section = header.0
+            pos = header.1
+            // what follows a header in its line is read as well
+            let rest = pos
+            while rest < end && is_space(text[rest]) { rest += 1 }
+            if rest < end { continue }
+        } else if text[at] != '#' && text[at] != ';' {
+            let (stop, quotes) = strip_comments(text, at, end, 0)
+            let after = at
+            while after < stop && in_name(text[after]) { after += 1 }
+            if after == at { return false }
+            let equals = after
+            while equals < stop && is_space(text[equals]) { equals += 1 }
+            if equals == stop {
+                cfg.note(section, text[at..after], .None)
+            } else {
+                if text[equals] != '=' { return false }
+                let from = equals + 1
+                while from < stop && is_space(text[from]) { from += 1 }
+                value.clear()
+                let .Some(more) = unescape(text, from, stop, mut value) else { return false }
+                // a backslash at the end of a line carries the value on into the next one
+                while more {
+                    pos = end
+                    if pos >= n { break }
+                    end = std.num.min(std.bytes.find_byte(text, pos, n, '\n') + 1, n)
+                    if text[pos] == 0u8 { break }
+                    let (kept, open) = strip_comments(text, pos, end, quotes)
+                    quotes = open
+                    // a line that is only blanks or a comment is passed over
+                    if kept == pos { continue }
+                    let .Some(still) = unescape(text, pos, kept, mut value) else { return false }
+                    more = still
+                }
+                cfg.note(section, text[at..after], .Some(std.text.from_utf8_lossy(value)))
+            }
+        }
+        pos = end
+    }
+    true
+}
+
+/// Notes in `cfg` what the file at `path` sets. One that is not there, cannot be read or is absurdly
+/// large sets nothing.
+priv fn read_config(path: str, mut cfg: RepoConfig) -> bool needs { std.sys.Fs } {
+    let .Some(data) = short_file(path, 16777216) else { return true }
+    parse_config(data, mut cfg)
+}
+
+/// A path that libgit2 reads from the repository's folder where it reads a `commondir` or a
+/// worktree's record; any other it takes as it stands.
+priv fn dotted(path: str) -> bool { path.starts_with("./") || path.starts_with("../") }
+
+/// `realpath(3)` as libgit2 calls it, spelled as the disk has it. `.None` where that fails: also for
+/// what is not there, which Blood's own resolver does not mind. macOS's also fails for a path longer
+/// than it takes, and takes a file that is named with `/` or `/.` after it.
+priv fn real_folder(path: str) -> Option<str> needs { std.sys.Fs } {
+    let named = path.clone()
+    if std.os.target() is .MacOs {
+        if path.len() > (if path.starts_with("/") { 1024u64 } else { 1023u64 }) { return .None }
+        while named.len() > 1 && (named.ends_with("/") || named.ends_with("/.")) { named = named[0..named.len() - 1].clone() }
+    }
+    let real = std.sys.Fs.resolve(named) catch { std.sys.IoError { .. } => return .None }
+    if !exists(real) { return .None }
+    .Some(as_stored(real))
+}
+
+/// Whether the system cannot say what is at `path`, other than that nothing is.
+priv fn out_of_reach(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => return !(kind is .NotFound) }
+    false
+}
+
+/// What libgit2 makes of a folder.
+priv enum Found {
+    Nothing
+    /// Its `commondir` cannot be followed, which ends the whole search.
+    Broken
+    /// It has a `HEAD`, and `objects` and `refs` there or in the folder that its `commondir` names.
+    Repository { common: str }
+}
+
+priv fn found_at(gitdir: str) -> Found needs { std.sys.Fs } {
+    // libgit2 reads `commondir` before it looks at anything else
+    let link = std.path.join(gitdir, "commondir")
+    let common = if file_at(link) {
+        let .Some(text) = small_text(link) else { return .Broken }
+        let named = std.text.trim_end(text)
+        // without `./` or `../` it is `realpath(3)` that reads it: from the current directory
+        let path = if dotted(named) { std.path.join(gitdir, named) } else { named }
+        let .Some(real) = real_folder(path) else { return .Broken }
+        real
+    } else { gitdir.clone() }
+    if !file_at(std.path.join(gitdir, "HEAD")) { return .Nothing }
+    // libgit2 asks for `objects/` and `refs/` with the slash, which counts toward the system's limit
+    let objects = std.path.join(common, "objects")
+    if objects.len() >= max_path() || !folder_at(objects) || !folder_at(std.path.join(common, "refs")) { return .Nothing }
+    .Repository { common }
+}
+
+/// Whether libgit2 opens the repository in `gitdir`, a resolved folder, and `root` then lies in its
+/// working folder. A bare repository has none. A linked worktree's is the one that holds the path on
+/// record for its `.git`, taken as written: no link in it is followed, and a move leaves it stale.
+priv fn works_in(gitdir: str, root: str) -> bool needs { std.sys.Fs } {
+    let .Repository { common } = found_at(gitdir) else { return false }
+    // libgit2 reads `info/grafts` as it opens a repository, and gives the repository up if that path
+    // is too long for the system
+    if std.path.join(common, "info/grafts").len() > max_path() { return false }
+    let linked = common != gitdir && exists(std.path.join(gitdir, "gitdir"))
+    // libgit2 reads the record of every repository that has one and asks who owns what it names,
+    // which ends the matter if the system cannot look that up
+    let record = std.text.trim_end(small_text(std.path.join(gitdir, "gitdir")) ?? "")
+    let recorded = if dotted(record) { std.path.normalize(std.path.join(gitdir, record)) } else { record }
+    if recorded.len() > 0 && out_of_reach(recorded) { return false }
+    let cfg = RepoConfig.new()
+    if !read_config(std.path.join(common, "config"), mut cfg) { return false }
+    // `config.worktree` is read only where the configuration itself asks for it
+    let .Some(own) = flag(cfg.worktreeconfig, false) else { return false }
+    if own {
+        let more = std.path.join(gitdir, "config.worktree")
+        if more.len() > max_path() || !read_config(more, mut cfg) { return false }
+    }
+    // libgit2 gives up on a version that is no number, and reads none as 0
+    let written: Option<i64> = match cfg.version {
+        .None => .Some(0),
+        .Some(.None) => .None,
+        .Some(.Some(value)) => integer(value),
+    }
+    let .Some(version) = written else { return false }
+    if version > 1 { return false }
+    if version == 1 {
+        // this libgit2 reads no SHA-256 repositories
+        let sha1 = match cfg.objectformat {
+            .None => true,
+            .Some(.None) => false,
+            .Some(.Some(format)) => format == "sha1",
+        }
+        if cfg.unknown || !sha1 { return false }
+    }
+    let .Some(bare) = flag(cfg.bare, false) else { return false }
+    if bare && !linked { return false }
+    let work = if linked {
+        std.path.parent(recorded) catch { NotFound { .. } => return false }
+    } else if cfg.worktree is .Some(.Some(named)) {
+        if named.len() == 0 { return false }
+        let .Some(real) = real_folder(std.path.join(gitdir, named)) else { return false }
+        real
+    } else {
+        std.path.parent(gitdir) catch { NotFound { .. } => return false }
+    }
     lies_in(root, work)
 }
 
-priv fn grafts_in_reach(dir: str) -> bool needs { std.sys.Fs } {
-    let git = std.path.join(dir, ".git")
-    if std.path.join(git, "info/grafts").len() <= max_path() { return true }
-    // (a `gitdir:` file leads elsewhere)
-    let st = std.sys.Fs.stat(git) catch { std.sys.IoError { .. } => return true }
-    !(st.kind is .Dir)
-}
-
-/// Whether `root`, a resolved path, lies in a git repository.
+/// Whether `root`, a resolved path, lies in a git repository, as fff decides it with libgit2: from
+/// `root` upwards, the first `.git` folder that is a repository, the first `.git` file, or the first
+/// folder that is a repository itself. A `.git` file that leads to none ends the search, and so does
+/// a `commondir` that cannot be followed.
 priv fn in_git_repo(root: str) -> bool needs { std.sys.Fs } {
     let dir = root.clone()
     while true {
-        // libgit2 reads `.git/info/grafts` as it opens a repository, and gives the repository up
-        // (it looks no further up) if that path is too long for the system
-        if has_repository(dir) { return grafts_in_reach(dir) && works_in(dir, root) }
+        let git = std.path.join(dir, ".git")
+        if file_at(git) {
+            let named = named_by(git) ?? ""
+            if named.len() == 0 { return false }
+            let .Some(gitdir) = real_folder(std.path.join(dir, named)) else { return false }
+            return works_in(gitdir, root)
+        }
+        // libgit2 looks for a repository at `.git` as written, and opens the folder that leads to
+        if folder_at(git) {
+            let found = found_at(git)
+            if found is .Broken { return false }
+            if found is .Repository { .. } {
+                let .Some(gitdir) = real_folder(git) else { return false }
+                return works_in(gitdir, root)
+            }
+        }
+        let found = found_at(dir)
+        if found is .Broken { return false }
+        if found is .Repository { .. } { return works_in(dir, root) }
         let up = std.path.parent(dir) catch { NotFound { .. } => return false }
         if up.len() == 0 || up == dir { return false }
         dir = up
@@ -660,9 +1008,14 @@ priv fn build_index(root: str, details: Details) -> Index needs { std.sys.Fs, st
         open: std.sync.Atomic.new(1),
         spare: if workers > 1 { workers * 2 } else { 0 },
     }
-    let _ = hunt.errands.send(Errand { path: [], rules: walk.DirIgnore.root(above.in_repo) })
+    // fff leaves out every file with a folder `.git` anywhere in its path, the root's own path included
+    if names_in(resolved).contains(".git") {
+        hunt.errands.close()
+    } else {
+        let _ = hunt.errands.send(Errand { path: [], rules: walk.DirIgnore.root(above.in_repo) })
+    }
     let room = std.u64.saturating_sub(max_path(), if resolved == "/" { 1 } else { resolved.len() + 1 })
-    let site = Site { root: resolved, room, git, above, excludes, exts, details }
+    let site = Site { root: resolved.clone(), room, git, above, excludes, exts, details }
     let parts: Vec<WalkPart> = std.tasks.run_workers(workers) { _w =>
         let w = Walker.new()
         while true {
@@ -706,7 +1059,9 @@ priv fn build_index(root: str, details: Details) -> Index needs { std.sys.Fs, st
     }
     let stamped = details is .Stamp
     let ix = Index {
-        root: root.clone(),
+        // files are opened by this path. A given one that is longer than the resolved one (through
+        // a long symbolic link, say) can be too long to open; a shorter one (`.`) is cheaper
+        root: if resolved.len() < root.len() { resolved.clone() } else { root.clone() },
         git,
         arena: Vec.with_capacity(bytes + ARENA_PAD),
         start: Vec.with_capacity(n),
@@ -755,5 +1110,8 @@ priv fn build_index(root: str, details: Details) -> Index needs { std.sys.Fs, st
         }
     }
     for i in 0..ARENA_PAD { ix.arena.push(0) }
+    // `look_up` asks about a file again. One whose whole path is too long for the system has to stay
+    // out of reach then, also when the root was given by a relative path, which would still open it
+    if resolved.len() + 1 + ix.longest > max_path() { ix.root = resolved }
     ix
 }

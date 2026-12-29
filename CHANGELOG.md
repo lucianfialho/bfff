@@ -12,7 +12,9 @@ Fixed, compared with fff:
 
 - **On aarch64, Apple Silicon included, fuzzy search gave other scores and results.** bfff used the AVX2 lane layout where fff uses a NEON one.
 - **A linked worktree counted as a repository when its record did not hold its real path**, such as after it was moved with `mv`, or when the record led there through a symbolic link.
-- Near the longest path that the system opens, bfff read ignore files that fff cannot.
+- **bfff could differ from fff on whether a folder is in a git repository**, and with that on dotfiles and on folders such as `node_modules`. It did not take a `.git` that is a symbolic link for one. It now reads `commondir`, the `gitdir` record and the repository's `config` as fff's library does, with `core.bare`, `core.worktree`, the format version and the extensions.
+- A root inside a `.git` folder has no files, as in fff.
+- Near the longest path that the system opens, bfff could give other results than fff: it read ignore files there that fff cannot, and its results depended on how the root was given (through a long symbolic link, say, or as a relative path).
 
 New in the checks: they run on macOS too, without GNU tools (`bench/bench.py` and `bench/rivals.py` cannot pin cores there), and `bench/fuzz_index.py` writes the records of some linked worktrees as if these had been moved.
 

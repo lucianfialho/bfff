@@ -9,7 +9,7 @@
   <img alt="Linux kernel sources, 4 threads. Finding a file by name takes 67 ms with ripgrep and fzf, 29 ms with bfff. Searching every file for a word that is nowhere takes 314 ms with ripgrep, 255 ms with bfff and 100 ms with its saved index. The fuzzy search alone takes 24 ms in fff and 9.7 ms in bfff." src="./assets/speed-light.svg" width="760">
 </picture>
 
-Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 7,000 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
+Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 7,400 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
 
 On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 6 CPUs](#benchmarks) with 4 threads:
 
@@ -68,7 +68,7 @@ Or build it yourself with Blood 0.0.25 and Clang 16 or newer (on a Mac, with the
 ```sh
 git clone https://github.com/ManzoliW/bfff && cd bfff
 blood pkg fetch                 # once: downloads the walk package
-blood test --release            # 39 tests (38 on Linux), on optimized code
+blood test --release            # 44 tests (42 on Linux), on optimized code
 blood build -o bfff-bin         # release build
 ```
 
@@ -441,7 +441,7 @@ Known differences inside the ported area:
 - Inside a git repository, fff's ranking also uses git status and recent commits, which bfff does not have. The checks above run on folders without a `.git`; the index is compared inside repositories too.
 - Files whose names are not valid UTF-8 are left out. fff indexes them with replacement characters.
 - fff's two folder walkers differ in details, and bfff follows the Rust one of a default build. Outside a git repository, released fff obeys `.gitignore` and bfff does not. In a submodule, bfff obeys the submodule's own `info/exclude`, as git and released fff do, but a default build of fff does not.
-- bfff does not read `core.worktree` and `core.bare` from a repository's configuration. When they put the working folder elsewhere, bfff indexes dotfiles and fff does not.
+- To tell whether a folder is in a git repository, bfff reads `HEAD`, `commondir`, `gitdir` and the repository's own `config` as fff's library, libgit2, does: `core.bare`, `core.worktree`, the format version and the extensions count. It does not look for these in the user's or the system's configuration, does not follow `include.path`, does not read `info/grafts` or `shallow`, and does not ask who owns a folder. So it accepts some repositories that libgit2 gives up on, such as one that belongs to another user, or one with a `shallow` file that does not parse. bfff can then list dotfiles, and folders such as `node_modules`, that fff leaves out because to it there is no repository.
 - In smart case, mathematical and squared capital letters such as `ℝ` do not count as uppercase.
 - The query is split at ASCII whitespace only, and `!text` treats every non-ASCII character as a letter.
 
