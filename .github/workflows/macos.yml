@@ -1,0 +1,99 @@
+# The checks of ci.yml on an Apple Silicon Mac, with the oldest macOS that bfff supports. They are a
+# workflow of their own so that a release for Linux does not wait for them: see release.yml.
+name: CI on macOS
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          bash .github/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood test --release
+      - run: blood build -o bfff-bin
+      - name: Smoke test
+        run: |
+          [ "$(./bfff-bin --version)" = "bfff $(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)" ]
+          ./bfff-bin lanes
+          ./bfff-bin find . "serch.blod"
+          ./bfff-bin find . "serch.blod" | grep -q "search.blood"
+          ./bfff-bin grep . "fn Index.build" | grep -q "index.blood:"
+          # nothing to install beside it, and nothing newer than macOS 15.0 asked for
+          [ "$(otool -L bfff-bin | awk 'NR > 1 { print $1 }')" = /usr/lib/libSystem.B.dylib ]
+          otool -l bfff-bin | grep -q 'minos 15\.0'
+      - name: Hostile folder trees, files and queries
+        run: bash bench/hostile.sh ./bfff-bin
+      - name: MCP server
+        run: python3 bench/mcp.py ./bfff-bin
+      - name: Files that change after a content index was saved
+        run: |
+          python3 bench/fuzz_saved.py ./bfff-bin 1 100
+          python3 bench/fuzz_saved.py ./bfff-bin 2 100
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bfff-macos-arm64
+          path: bfff-bin
+      - name: Pack it as for a release, and try that
+        run: |
+          bash .github/pack.sh bfff-bin "$RUNNER_TEMP/blood" dist
+          mkdir try && tar -xzf dist/bfff-macos-arm64.tar.gz -C try
+          codesign --verify try/bfff-macos-arm64/bfff
+          try/bfff-macos-arm64/bfff find . serch.blod | grep "search.blood"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files-macos
+          path: dist/*
+
+  # The complete output must equal fff's here too. The runner's disk does not tell names apart by
+  # case: 13 pairs of files in the Linux sources become one file each, for both programs alike,
+  # which leaves 96,809 files instead of 96,822.
+  same-as-fff-macos:
+    needs: test-macos
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        corpus: [vscode, linux]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bench/fffref/target/release/fffref
+          key: fffref-macos-arm64-${{ hashFiles('bench/fffref/Cargo.*', 'bench/fffref/src/**') }}
+      - name: Build the reference harness around the real fff
+        run: |
+          [ -x bench/fffref/target/release/fffref ] && exit 0
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo +1.101.0 build --release --locked --manifest-path bench/fffref/Cargo.toml
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bfff-macos-arm64
+      - run: bash bench/corpora.sh "$RUNNER_TEMP/corpora" ${{ matrix.corpus }}
+      - name: Compare
+        run: |
+          chmod +x bfff-bin
+          ./bfff-bin lanes
+          bash bench/verify.sh "$RUNNER_TEMP/corpora/${{ matrix.corpus }}"
+          python3 bench/mcp.py ./bfff-bin "$RUNNER_TEMP/corpora/${{ matrix.corpus }}"

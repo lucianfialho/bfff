@@ -25,8 +25,8 @@ file it is in, and shows at most 200 lines per file unless the limit is 0.
 --indexed keeps an index of the files' contents in the user's cache folder (~/.cache/bfff) and
 reads only the files that can match or have changed since. The results are the same.
 mcp serves find and grep for DIR, by default the current folder, to an AI agent on stdin/stdout.
-Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2: fff's fuzzy scores depend on
-the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
+Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2|neon: fff's fuzzy scores depend
+on the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
 """
 
 pub fn main() -> u8 {

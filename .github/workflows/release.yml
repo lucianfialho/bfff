@@ -1,4 +1,6 @@
-# A tag such as v0.4.0 publishes the program that has just passed every check of CI.
+# A tag such as v0.4.0 publishes the program that has just passed every check of CI. The program for
+# macOS has checks and jobs of its own: it is added to that release once they pass, and if they fail,
+# the release for Linux stands.
 name: Release
 on:
   push:
@@ -37,3 +39,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag --title "bfff ${GITHUB_REF_NAME#v}" --notes-file notes.md
+
+  checks-macos:
+    uses: ./.github/workflows/macos.yml
+
+  # adds the program for macOS, and what to know about it, to the release that `publish` made
+  publish-macos:
+    needs: [publish, checks-macos]
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files-macos
+          path: dist
+      - name: The tag and the program agree on the version
+        run: |
+          (cd dist && shasum -a 256 -c *.sha256)
+          tar -xzf dist/bfff-macos-arm64.tar.gz -C "$RUNNER_TEMP"
+          [ "$("$RUNNER_TEMP/bfff-macos-arm64/bfff" --version)" = "bfff ${GITHUB_REF_NAME#v}" ]
+      # the job can be run again: the files are replaced, and the note is not added twice
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --clobber
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          grep -qF '`bfff-macos-arm64.tar.gz` runs on' notes.md ||
+            printf '\n`bfff-macos-arm64.tar.gz` runs on Apple Silicon with macOS 15 or newer. It is the file that CI compared with fff there. It is not notarized: macOS does not start a copy that a browser downloaded until you run `xattr -d com.apple.quarantine bfff-macos-arm64/bfff`.\n' >> notes.md
+          gh release edit "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --notes-file notes.md

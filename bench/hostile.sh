@@ -3,11 +3,14 @@
 #
 #   bench/hostile.sh [PATH_TO_BFFF]
 #
-# Every command gets 10 seconds and 3 GB of address space.
+# Every command gets 10 seconds and, except on macOS, which has no such limit, 3 GB of address space.
 set -u
 bfff=$(realpath "${1:-$(dirname "$0")/../bfff-bin}")
-ulimit -v 3000000
-work=$(mktemp -d); trap 'cd /; chmod -R u+rwX "$work"; rm -rf "$work"' EXIT
+[ "$(uname)" = Darwin ] || ulimit -v 3000000 # macOS has no address space limit
+depth=1500; [ "$(uname)" != Darwin ] || depth=400 # paths end at 1024 bytes on macOS, 4096 on Linux
+# not every macOS has timeout: perl's alarm ends a hung run too (called as: timeout -s KILL SECONDS COMMAND...)
+command -v timeout > /dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$3" "${@:4}"; }
+work=$(mktemp -d) || exit 1; trap 'cd /; chmod -R u+rwX "$work"; rm -rf "$work"' EXIT
 cd "$work"
 failed=0
 expect() { # name, exit code, text that stdout and stderr must contain, command...
@@ -50,10 +53,15 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 # sizes
-tree; for _ in $(seq 1500); do mkdir d; cd d; done; echo needle > x; cd "$work"; mv d t/
-expect "1,500 nested folders" 0 "3 matching lines in 3 files" grep t needle
+tree; for _ in $(seq $depth); do mkdir d; cd d; done; echo needle > x; cd "$work"; mv d t/
+expect "$depth nested folders" 0 "3 matching lines in 3 files" grep t needle
 mkdir home; printf '[core]\n\texcludesFile = %s/rules\n' "$work" > home/.gitconfig; echo '/a/rule' > rules
-HOME=$work/home expect "1,500 nested folders and the user's own ignore rules" 0 "3 matching lines in 3 files" grep t needle
+HOME=$work/home expect "$depth nested folders and the user's own ignore rules" 0 "3 matching lines in 3 files" grep t needle
+# a file in a folder within the limit whose own path is past it: a shorter, relative one still makes it
+limit=4095; [ "$(uname)" != Darwin ] || limit=1023
+tree; real=$(cd t && pwd -P); low=$(printf 'd/%.0s' $(seq $(((limit - ${#real} - 10) / 2))))
+mkdir -p "t/$low"; echo needle > "t/${low}past_the_path_limit"
+expect "a file past the system's path limit" 0 "1 files or folders could not be read and are missing" grep t needle
 tree; for _ in $(seq 1000); do echo needle; done > t/many.txt
 expect "--limit 0 shows every line" 0 "1002 matching lines in 3 files" grep t needle --limit 0
 expect "the largest limit" 0 "3 files indexed" find t txt --limit 18446744073709551615
