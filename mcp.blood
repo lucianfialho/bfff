@@ -51,7 +51,7 @@ priv struct Asker {
 }
 
 /// `bfff mcp [DIR] [--indexed] [--threads N]`
-priv fn mcp_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn mcp_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.HostTelemetry, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
     let has_dir = args.len() > 1 && !args[1].starts_with("--")
     let all: Vec<str> = ["mcp", if has_dir { args[1].clone() } else { "." }]
     let from: u64 = if has_dir { 2 } else { 1 }
@@ -347,7 +347,7 @@ priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
     let cache = ContentCache.none(ix)
     if indexed { use_saved_index(s.flags, ix, mut cache) }
     // one more, to know whether there is a next page
-    let o = GrepOptions { page_limit: offset + limit + 1, max_matches_per_file: 0, threads: thread_count(s.flags) }
+    let o = GrepOptions { page_limit: offset + limit + 1, max_matches_per_file: 0, threads: grep_threads(s.flags) }
     let r = grep_literal(ix, mut cache, pattern, q.constraints, o, mut reader)
     let hint = ""
     if r.unsupported.len() == 0 && r.lines.matches.len() == 0 {

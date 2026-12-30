@@ -33,6 +33,7 @@ for k in range(count):
     b = subprocess.run([B, "frizbee", paths_file, q, str(t)], capture_output=True)
     if r.stdout != b.stdout or b.returncode != 0:
         bad += 1
-        print(f"DIFF needle={q!r} typos={t} rust_lines={r.stdout.count(b'\n')} blood_lines={b.stdout.count(b'\n')} {b.stderr[:200]!r}")
+        rows = [x.stdout.count(b"\n") for x in (r, b)]  # not in the f-string: macOS has Python 3.9
+        print(f"DIFF needle={q!r} typos={t} rust_lines={rows[0]} blood_lines={rows[1]} {b.stderr[:200]!r}")
         if bad > 10: break
 print(f"checked={k + 1} mismatches={bad}")

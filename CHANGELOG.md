@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+New: **Macs with Apple Silicon**, from macOS 15 on. A release also gets a ready-made program for them, `bfff-macos-arm64.tar.gz`, once the checks on an Apple Silicon Mac, the comparison with fff among them, have passed. [How it differs from Linux](./README.md#command-line).
+
+- Outside a git repository, bfff skips the folders in `Library` that fff skips on a Mac.
+- A whole path can be at most 1,023 bytes long there, the longest that macOS opens.
+- A root typed in another letter case or Unicode form than on disk is taken as the disk spells it, as in fff.
+- Threads are sized much as fff sizes them there: half of the cores walk folders and build the content index, and the performance cores run `grep`. With all of them these were slower on an M3 Pro. File search still ranks names on all cores.
+
+Fixed, compared with fff:
+
+- **On aarch64, Apple Silicon included, fuzzy search gave other scores and results.** bfff used the AVX2 lane layout where fff uses a NEON one.
+- **A linked worktree counted as a repository when its record did not hold its real path**, such as after it was moved with `mv`, or when the record led there through a symbolic link.
+- **bfff could differ from fff on whether a folder is in a git repository**, and with that on dotfiles and on folders such as `node_modules`. It did not take a `.git` that is a symbolic link for one. It now reads `commondir`, the `gitdir` record and the repository's `config` as fff's library does, with `core.bare`, `core.worktree`, the format version and the extensions.
+- A root inside a `.git` folder has no files, as in fff.
+- Near the longest path that the system opens, bfff could give other results than fff: it read ignore files there that fff cannot, and its results depended on how the root was given (through a long symbolic link, say, or as a relative path).
+
+New in the checks: they run on macOS too, without GNU tools (`bench/bench.py` and `bench/rivals.py` cannot pin cores there), and `bench/fuzz_index.py` writes the records of some linked worktrees as if these had been moved.
+
 ## 0.6.0 - 2026-12-29
 
 New in `bfff mcp`:

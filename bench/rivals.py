@@ -11,6 +11,8 @@ command  whole commands from a folder to the 50 best paths
 The programs take turns; the numbers are medians in milliseconds. fzf ranks by other rules, so its
 results are not compared. Environment: ROUNDS (10), THREADS ("1 4"), PARTS ("grep list match
 command"), RIVALS_JSON (all timings).
+
+macOS cannot hold a process to cores: only the thread counts are the same there, and the output says so.
 """
 import json, os, re, shlex, statistics as st, subprocess, sys, tempfile, time
 
@@ -20,7 +22,8 @@ RG, FZF = os.environ.get("RG", "rg"), os.environ.get("FZF", "fzf")
 ROUNDS = int(os.environ.get("ROUNDS", "10"))
 THREADS = [int(t) for t in os.environ.get("THREADS", "1 4").split()]
 PARTS = os.environ.get("PARTS", "grep list match command").split()
-CPUS = sorted(os.sched_getaffinity(0))
+MAC = sys.platform == "darwin"  # no way to pin a process to cores there: only the worker count is set
+CPUS = list(range(os.cpu_count())) if MAC else sorted(os.sched_getaffinity(0))
 WORDS = {"vscode": ["FFF_BENCH_absent", "registerSingleton", "TODO", "controller"],
          "linux": ["FFF_BENCH_absent", "netif_carrier_off", "TODO", "controller"]}
 QUERIES = {"vscode": ["mo", "controller", "contrller", "editorservice", "src/vs/workbench"],
@@ -29,11 +32,11 @@ timings = {}
 
 
 def run(command, threads, cache="/nonexistent", stdin=subprocess.DEVNULL):
-    """Milliseconds and output of a command, a list or a shell line, on `threads` cores."""
+    """Milliseconds and output of a command, a list or a shell line, on `threads` cores (macOS: not pinned)."""
     if isinstance(command, str): command = ["bash", "-c", command]
     env = dict(os.environ, BLOOD_THREADS=str(threads), GOMAXPROCS=str(threads), XDG_CACHE_HOME=cache)
     start = time.perf_counter()
-    p = subprocess.run(["taskset", "-c", ",".join(map(str, CPUS[:threads]))] + command, capture_output=True, env=env, stdin=stdin)
+    p = subprocess.run(([] if MAC else ["taskset", "-c", ",".join(map(str, CPUS[:threads]))]) + command, capture_output=True, env=env, stdin=stdin)
     ms = (time.perf_counter() - start) * 1e3
     if p.returncode not in (0, 1): sys.exit(f"exit {p.returncode}: {command}\n{p.stderr.decode(errors='replace')[-500:]}")
     return ms, p.stdout
@@ -65,6 +68,11 @@ def bfff_ms(folder, queries, threads, *more):
 
 if len(sys.argv) < 2 or any(a.partition("=")[0] not in WORDS for a in sys.argv[1:]): sys.exit(__doc__)
 if len(CPUS) < max(THREADS): sys.exit(f"only {len(CPUS)} cores for {max(THREADS)} threads")
+if MAC:
+    print("# Cores were not pinned: macOS cannot hold a process to cores, so the system places the threads on performance or efficiency cores. "
+          "\"Nthr\" tells each program to use N threads (rg -j, fzf --threads and GOMAXPROCS, bfff --threads and BLOOD_THREADS); it does not limit cores.\n"
+          "# In the command lines rg and fzf run at once with N threads each, so the pipe can use up to 2N cores where bfff find uses N.\n"
+          "# bfff asks for user-initiated priority on the threads it starts; rg and fzf do not.", flush=True)
 with tempfile.TemporaryDirectory() as tmp:
     for corpus, _, folder in (a.partition("=") for a in sys.argv[1:]):
         folder = os.path.abspath(folder); cache = os.path.join(tmp, corpus); os.mkdir(cache)

@@ -23,7 +23,7 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 ## What bfff does about hostile trees
 
 - `package.blood` limits the program to files, environment variables, its own output and threads. If its Blood code tried to use the network or start a process, it would not compile.
-- Symbolic links are not followed, neither to folders nor to files. The one exception is `.git`: a link, or a `gitdir:` file, can name a repository elsewhere, and its ignore rules are then read.
+- Symbolic links are not followed, neither to folders nor to files: nothing behind a link is listed or searched. What bfff reads for itself can lie behind one: ignore files, and `.git` with the files in a repository that bfff reads. Such a link, or a `gitdir:` file, can name a place anywhere on the machine. What is read there is not printed.
 - Files are opened without blocking and checked to be regular files, so a named pipe cannot hang a search.
 - `find` and `grep` print control characters in names and lines as `\xNN`.
 - Files over 10 MiB are not searched. To tell while listing whether a file is binary, bfff reads at most 4 KiB, and only of `.blp` files.
@@ -38,13 +38,13 @@ Out of scope: slow searches on very large trees; the programs in `bench/`, and t
 - Blood is pre-alpha. Its own policy says that the ownership checker "is early pre-alpha and still accepts some unsafe programs". bfff has no `unsafe` code and no native code of its own, but that is not a proof of memory safety.
 - To list folders fast, bfff calls the operating system directly, through `std.os.Libc` from Blood's standard library. The compiler still refuses code in bfff that starts a process or uses `std.sys.Net`, but it can no longer rule out a network connection made through `std.os.Libc`. Up to 0.3.1 it could. bfff makes none: only `index.blood`, `main.blood` and `mcp.blood` can reach `std.os.Libc`, and they use it to open, list and look up folders and files.
 - `bfff mcp` hands an AI agent whatever the files contain, including text written to mislead it. The agent's client has to treat results as data. Files that git ignores are left out, but only inside a git repository, and a secret in any other file can turn up in a result.
-- bfff is not a sandbox. Its one dependency, Blood's `walk`, has file-system and environment access and is allowed to call native code (for a macOS system call that Linux builds do not use).
+- bfff is not a sandbox. Its one dependency, Blood's `walk`, has file-system and environment access and is allowed to call native code (for a macOS system call that Linux builds do not use). The program for macOS links that call, `getattrlistbulk`, but bfff lists folders another way and does not make it.
 - An index out of range or an integer overflow stops the program with exit code 101 instead of corrupting memory. If input can trigger that, it is a bug: please report it.
 - A saved index can miss a change that the file system does not record. That can happen when a program keeps writing to a file through a memory map, or on file systems without reliable change times. Git has the same limit. Without `--indexed` every file is read.
 - A saved index has no checksum. If its bytes are altered on disk without changing its length, it can hide matches.
 - `bfff grep` and `bfff mcp` read files instead of memory-mapping them, so another process cannot end them by shortening a file during a search. Up to 0.5.0 it could, with files of 256 KiB or more. A program that uses bfff as a package and keeps files in a `ContentCache.new` still maps them and can die with a bus error; `ContentCache.none` maps nothing.
 - Names that are not valid UTF-8 are not indexed.
-- Linux on x86-64 with AVX2 is the only tested platform.
+- Linux on x86-64 with AVX2, and macOS on Apple Silicon, are the only tested platforms.
 
 ## Dependencies
 
