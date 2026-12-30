@@ -1,10 +1,10 @@
 namespace bfff
 
 // Plain-text content search: port of crates/fff-core/src/grep (grep.rs, prefilter.rs,
-// sink.rs), the line engine of crates/fff-grep and simd_string_utils/memmem.rs, for
-// `GrepMode::PlainText` with smart case. Regex and fuzzy grep modes, multi-line (`\n`)
-// patterns, context lines and definition classification are not ported. For the content index
-// see content.blood.
+// sink.rs, multi_pattern.rs), the line engine of crates/fff-grep and simd_string_utils/memmem.rs,
+// for `GrepMode::PlainText` with smart case and for several texts at once. Regex and fuzzy grep
+// modes, multi-line (`\n`) patterns, context lines and definition classification are not ported.
+// For the content index see content.blood.
 
 pub const MAX_LINE_DISPLAY_LEN: u64 = 512
 /// Larger files are never searched (fff's default `max_file_size`).
@@ -31,8 +31,8 @@ pub struct GrepMatch {
     /// The line's display text: `text_len` bytes at `text_at` in the owning `GrepLines.text`.
     pub text_at: u32
     pub text_len: u32
-    /// Start columns of every occurrence on the line: `span_count` entries at `span_at` in
-    /// `GrepLines.spans` (each ends `pattern length` later, clipped to the line).
+    /// Where the searched text is on the line: `span_count` entries at `span_at` in
+    /// `GrepLines.spans`, see `span_start` and `span_end`.
     pub span_at: u32
     pub span_count: u32
     /// Which worker's `GrepLines` the offsets above point into, until results are merged.
@@ -44,13 +44,16 @@ pub struct GrepMatch {
 pub struct GrepLines {
     pub matches: Vec<GrepMatch>
     pub text: Vec<u8>
+    /// The start column in the low half, the end column in the high half.
     pub spans: Vec<u32>
     /// Files that could not be opened or read.
     pub unreadable: u64
+    /// Of a search for several texts: bit i is set if text i occurs in a searched file.
+    pub present: u64
 }
 
 pub fn GrepLines.new() -> GrepLines {
-    GrepLines { matches: [], text: [], spans: [], unreadable: 0 }
+    GrepLines { matches: [], text: [], spans: [], unreadable: 0, present: 0 }
 }
 
 pub fn GrepLines.line(g: GrepLines, m: GrepMatch) -> [u8] {
@@ -58,7 +61,11 @@ pub fn GrepLines.line(g: GrepLines, m: GrepMatch) -> [u8] {
 }
 
 pub fn GrepLines.span_start(g: GrepLines, m: GrepMatch, k: u64) -> u64 {
-    g.spans[m.span_at.to_u64() + k].to_u64()
+    (g.spans[m.span_at.to_u64() + k] & 0xFFFF).to_u64()
+}
+
+pub fn GrepLines.span_end(g: GrepLines, m: GrepMatch, k: u64) -> u64 {
+    (g.spans[m.span_at.to_u64() + k] >> 16).to_u64()
 }
 
 /// Appends match `m` of `from`, copying its text and spans over.
@@ -76,7 +83,6 @@ priv fn GrepLines.adopt(mut g: GrepLines, from: GrepLines, m: GrepMatch) {
 
 pub struct GrepResult {
     pub lines: GrepLines
-    pub pattern_len: u64
     pub files_with_matches: u64
     pub searched: u64
     pub filtered: u64
@@ -462,16 +468,33 @@ pub fn Finder.find(f: Finder, hay: [u8], from: u64, to: u64) -> u64 {
     if f.fold { f.scan(hay, from, to, true) } else { f.scan(hay, from, to, false) }
 }
 
-/// fff-grep's line loop plus `PlainTextSink`: one `GrepMatch` per matching line, with the
-/// line's display text and the column of every occurrence on it. `first` is the first match in
-/// `buf[..len]`.
-priv fn search_buffer(f: Finder, buf: [u8], len: u64, first: u64, max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) -> u64 {
+/// Puts the first occurrence of each text in `next`, or the length of `data`. Whether there is any.
+priv fn find_each(finders: Vec<Finder>, data: [u8], mut next: Vec<u64>) -> bool {
+    let any = false
+    for i in 0..finders.len() {
+        next[i] = finders[i].find(data, 0, data.len())
+        any = any || next[i] < data.len()
+    }
+    any
+}
+
+/// fff-grep's line loop plus `PlainTextSink` and `AhoCorasickSink`: one `GrepMatch` per matching
+/// line, with the line's display text and the places of the texts on it. `next` is what
+/// `find_each` left there for `buf`.
+priv fn search_buffer(finders: Vec<Finder>, buf: [u8], mut next: Vec<u64>, max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) -> u64 {
+    let len = buf.len()
     let pos: u64 = 0
     let counted: u64 = 0
     let line_no: u64 = 1
     let found: u64 = 0
-    let p = first
-    while p < len {
+    loop {
+        let p = len
+        for i in 0..finders.len() {
+            // each text is looked for from its last occurrence on, so the file is read once for each
+            if next[i] < pos { next[i] = finders[i].find(buf, pos, len) }
+            p = std.num.min(p, next[i])
+        }
+        if p == len { break }
         let ls = match std.bytes.rfind_byte(buf[pos..p], '\n') {
             .Some(i) => pos + i + 1,
             .None => pos,
@@ -490,15 +513,28 @@ priv fn search_buffer(f: Finder, buf: [u8], len: u64, first: u64, max_matches: u
             while cut > ls && (buf[cut] & 0xC0) == 0x80 { cut -= 1 }
             dend = cut
         }
-        // every (possibly overlapping) occurrence inside the display bytes; the line's first is `p`
+        // Inside the display bytes, one text is shown at every place, also where it overlaps
+        // itself. Of several, the one that ends first is shown, the longest if there is a choice,
+        // and the search goes on behind it, like that of an Aho-Corasick automaton.
         let span_at = out.spans.len()
-        let hit = if p + f.len() <= dend { p } else { dend }
-        while hit < dend {
-            out.spans.push((hit - ls).to_u32())
-            hit = f.find(buf, hit + 1, dend)
+        let at = p
+        loop {
+            let start = len
+            let end = dend + 1
+            for i in 0..finders.len() {
+                if next[i] < at { next[i] = finders[i].find(buf, at, len) }
+                let e = next[i] + finders[i].len()
+                if e < end || (e == end && next[i] < start) {
+                    start = next[i]
+                    end = e
+                }
+            }
+            if end > dend { break }
+            out.spans.push((start - ls).to_u32() | ((end - ls).to_u32() << 16))
+            at = if finders.len() == 1 { start + 1 } else { end }
         }
         let span_count = out.spans.len() - span_at
-        let col: u64 = if span_count > 0 { out.spans[span_at].to_u64() } else { 0 }
+        let col: u64 = if span_count > 0 { (out.spans[span_at] & 0xFFFF).to_u64() } else { 0 }
         let text_at = out.text.len()
         out.text.push_bytes(buf[ls..dend])
         out.matches.push(GrepMatch {
@@ -516,7 +552,6 @@ priv fn search_buffer(f: Finder, buf: [u8], len: u64, first: u64, max_matches: u
         found += 1
         if max_matches != 0 && found >= max_matches { break }
         pos = line_end
-        p = f.find(buf, pos, len)
     }
     found
 }
@@ -550,11 +585,29 @@ pub fn any_uppercase(text: [u8]) -> bool {
     false
 }
 
-/// Every byte of `text` stands for itself.
-priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Constraint>, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
-    let res = GrepResult { lines: GrepLines.new(), pattern_len: text.len(), files_with_matches: 0, searched: 0, filtered: ix.count(), unsupported: "" }
-    if text.len() == 0 { return res }
-    let finder = Finder.new(text, !any_uppercase(text))
+/// A text with smart case, in which every byte stands for itself.
+priv fn literal(text: [u8]) -> Finder { Finder.new(text, !any_uppercase(text)) }
+
+/// The files that may contain one of the texts, one bit each, or nothing if all may.
+priv fn candidates(cache: ContentCache, finders: Vec<Finder>) -> Vec<u64> {
+    let all: Vec<u64> = []
+    if cache.content.len() == 0 { return all }
+    for i in 0..finders.len() {
+        let one = cache.content[0].candidates(finders[i].needle)
+        if one.len() == 0 { return one }
+        if i == 0 {
+            all = one
+        } else {
+            for w in 0..one.len() { all[w] = all[w] | one[w] }
+        }
+    }
+    all
+}
+
+/// The lines with any of the texts, none of which is empty.
+priv fn grep_literal(ix: Index, mut cache: ContentCache, finders: Vec<Finder>, cs: Vec<Constraint>, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let res = no_lines(ix.count(), "")
+    if finders.len() == 0 || finders[0].len() == 0 { return res }
     // prefilter: text files within the size limit that pass the constraints, most recently
     // modified first (frecency is not ported, so mtime is the whole ranking)
     let some: Vec<u32> = []
@@ -572,7 +625,8 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
     let page_limit = std.num.min(o.page_limit, MAX_PAGE_LIMIT)
     let workers = std.num.min(o.threads, std.tasks.Tasks.width())
     // files that the content index rules out count as searched
-    let may: Vec<u64> = if cache.content.len() > 0 { cache.content[0].candidates(text) } else { [] }
+    let may = candidates(cache, finders)
+    let next: Vec<u64> = Vec.filled(finders.len(), 0)
     let start: u64 = 0
     let filled_at = std.u64.MAX
     // the page is often full after a few files, which is not worth waking workers for
@@ -586,7 +640,7 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
         read += 1
         let before = res.lines.matches.len()
         cache.install(ix, picked(cache, some, filter, start), o.max_file_size, mut reader)
-        search_file(ix, cache, finder, picked(cache, some, filter, start), start.to_u32(), 0, o.max_matches_per_file, mut reader, mut res.lines)
+        search_file(ix, cache, finders, mut next, picked(cache, some, filter, start), start.to_u32(), 0, o.max_matches_per_file, mut reader, mut res.lines)
         if res.lines.matches.len() > before { res.files_with_matches += 1 }
         if res.lines.matches.len() >= page_limit { filled_at = start }
         start += 1
@@ -602,19 +656,20 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
         // searched files are a prefix of the list. Once they hold enough matches to fill the
         // page, nobody claims more. (fff searches growing batches and waits after each one; the
         // page is the same.)
-        let next = std.sync.Atomic.new(0u64)
+        let claimed = std.sync.Atomic.new(0u64)
         let found = std.sync.Atomic.new(res.lines.matches.len())
         let parts: Vec<GrepLines> = std.tasks.run_workers(workers) { w =>
             let local = Reader.new(ix)
+            let first: Vec<u64> = Vec.filled(finders.len(), 0)
             let out = GrepLines.new()
             let run: u64 = 1
             while found.load(std.sync.Ordering.Relaxed) < page_limit {
-                let at = next.fetch_add(run, std.sync.Ordering.Relaxed)
+                let at = claimed.fetch_add(run, std.sync.Ordering.Relaxed)
                 if at >= total { break }
                 let before = out.matches.len()
                 for i in at..std.num.min(at + run, total) {
                     let k = rest[i].to_u64()
-                    search_file(ix, cache, finder, picked(cache, some, filter, k), rest[i], w.to_u32(), o.max_matches_per_file, mut local, mut out)
+                    search_file(ix, cache, finders, mut first, picked(cache, some, filter, k), rest[i], w.to_u32(), o.max_matches_per_file, mut local, mut out)
                 }
                 if out.matches.len() > before { let _ = found.fetch_add(out.matches.len() - before, std.sync.Ordering.Relaxed) }
                 // short runs while the page may still fill, and at the end, so that nobody waits
@@ -624,8 +679,11 @@ priv fn grep_literal(ix: Index, mut cache: ContentCache, text: [u8], cs: Vec<Con
             out
         }
         // the searched files join the content cache for later searches
-        for i in 0..std.num.min(next.load(std.sync.Ordering.Relaxed), total) { cache.install(ix, picked(cache, some, filter, rest[i].to_u64()), o.max_file_size, mut reader) }
-        for i in 0..parts.len() { res.lines.unreadable += parts[i].unreadable }
+        for i in 0..std.num.min(claimed.load(std.sync.Ordering.Relaxed), total) { cache.install(ix, picked(cache, some, filter, rest[i].to_u64()), o.max_file_size, mut reader) }
+        for i in 0..parts.len() {
+            res.lines.unreadable += parts[i].unreadable
+            res.lines.present = res.lines.present | parts[i].present
+        }
         // each worker's matches are in scan order: merge them file by file until the page is full
         let taken: Vec<u64> = Vec.filled(parts.len(), 0)
         while filled_at == std.u64.MAX {
@@ -662,12 +720,12 @@ priv fn picked(cache: ContentCache, some: [u32], filter: bool, k: u64) -> u32 { 
 /// `pread` of the indexed size and one `close`; large ones are read as a whole only once a piece of
 /// them matches. fff maps large files instead, and dies with a bus error when another program
 /// shortens one meanwhile.
-priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, order: u32, owner: u32, max_matches: u64, mut reader: Reader, mut out: GrepLines) needs { std.sys.Fs } {
+priv fn search_file(ix: Index, cache: ContentCache, finders: Vec<Finder>, mut next: Vec<u64>, file: u32, order: u32, owner: u32, max_matches: u64, mut reader: Reader, mut out: GrepLines) needs { std.sys.Fs } {
     let fi = file.to_u64()
     let slot = cache.slot[fi].to_u64()
     if slot != 0 {
         let data = cache.maps[slot - 1].view_of()
-        search_bytes(finder, data, max_matches, file, order, owner, mut out)
+        search_bytes(finders, data, mut next, max_matches, file, order, owner, mut out)
         return
     }
     let opened = try reader.open(ix, file)
@@ -679,7 +737,8 @@ priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, o
         },
     }
     let size = ix.size[fi]
-    let overlap = finder.len() - 1
+    let overlap: u64 = 0
+    for i in 0..finders.len() { overlap = std.num.max(overlap, finders[i].len() - 1) }
     // a piece starts with the last bytes of the one before, where a match may have begun
     if size > PIECE && overlap < PIECE / 2 {
         let at: u64 = 0
@@ -690,7 +749,7 @@ priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, o
             let n = reader.data.len()
             // an error shows again below; a shorter file ends here
             if piece.is_err() || n <= overlap { break }
-            absent = finder.find(reader.data, 0, n) == n
+            absent = !find_each(finders, reader.data, mut next)
             at += n - overlap
         }
         if absent && at + overlap >= size {
@@ -705,26 +764,42 @@ priv fn search_file(ix: Index, cache: ContentCache, finder: Finder, file: u32, o
         out.unreadable += 1
         return
     }
-    search_bytes(finder, reader.data, max_matches, file, order, owner, mut out)
+    search_bytes(finders, reader.data, mut next, max_matches, file, order, owner, mut out)
 }
 
 /// A file with a NUL byte is binary and has no lines to show. fff reads every file once after its
 /// scan to find out; here only the files with a match are checked.
-priv fn search_bytes(finder: Finder, data: [u8], max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) {
-    let first = finder.find(data, 0, data.len())
-    if first < data.len() && std.bytes.find_byte(data, 0, data.len(), 0) == data.len() { let _ = search_buffer(finder, data, data.len(), first, max_matches, file, order, owner, mut out) }
+priv fn search_bytes(finders: Vec<Finder>, data: [u8], mut next: Vec<u64>, max_matches: u64, file: u32, order: u32, owner: u32, mut out: GrepLines) {
+    if !find_each(finders, data, mut next) || std.bytes.find_byte(data, 0, data.len(), 0) < data.len() { return }
+    for i in 0..std.num.min(finders.len(), 64) {
+        if next[i] < data.len() { out.present = out.present | (1u64 << i) }
+    }
+    let _ = search_buffer(finders, data, mut next, max_matches, file, order, owner, mut out)
+}
+
+priv fn no_lines(filtered: u64, move unsupported: str) -> GrepResult { GrepResult { lines: GrepLines.new(), files_with_matches: 0, searched: 0, filtered, unsupported } }
+
+/// The lines with any of the texts, each of which is taken literally, like fff's `multi_grep`. A
+/// capital letter in one of them makes the search case-sensitive for all.
+pub fn multi_grep(ix: Index, mut cache: ContentCache, texts: Vec<str>, cs: Vec<Constraint>, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let bad = first_unsupported(cs)
+    if bad.len() > 0 { return no_lines(0, move bad) }
+    let fold = true
+    for i in 0..texts.len() {
+        if texts[i].len() == 0 { return no_lines(ix.count(), "an empty text matches every line, which is not ported") }
+        fold = fold && !any_uppercase(texts[i])
+    }
+    let finders: Vec<Finder> = []
+    for i in 0..texts.len() { finders.push(Finder.new(texts[i], fold)) }
+    grep_literal(ix, mut cache, finders, cs, o, mut reader)
 }
 
 pub fn grep(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
     let bad = first_unsupported(q.constraints)
-    if bad.len() > 0 {
-        return GrepResult { lines: GrepLines.new(), pattern_len: 0, files_with_matches: 0, searched: 0, filtered: 0, unsupported: bad }
-    }
+    if bad.len() > 0 { return no_lines(0, move bad) }
     let text = q.grep_text()
-    if has_newline_escape(text) {
-        return GrepResult { lines: GrepLines.new(), pattern_len: text.len(), files_with_matches: 0, searched: 0, filtered: ix.count(), unsupported: "multi-line patterns are not ported" }
-    }
-    let res = grep_literal(ix, mut cache, text, q.constraints, o, mut reader)
+    if has_newline_escape(text) { return no_lines(ix.count(), "multi-line patterns are not ported") }
+    let res = grep_literal(ix, mut cache, [literal(text)], q.constraints, o, mut reader)
     // a constrained search that scanned everything and found nothing retries the raw query
     // as one literal (fff: tokens like `!=` may have been swallowed as constraints)
     if res.unsupported.len() > 0 || res.lines.matches.len() > 0 || q.constraints.len() == 0 { return res }
@@ -737,6 +812,6 @@ pub fn grep(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut re
     let lit = strip_leading_backslash(raw[a..b])
     if has_newline_escape(lit) { return res }
     let none: Vec<Constraint> = []
-    let fallback = grep_literal(ix, mut cache, lit, none, o, mut reader)
+    let fallback = grep_literal(ix, mut cache, [literal(lit)], none, o, mut reader)
     if fallback.lines.matches.len() == 0 { res } else { fallback }
 }

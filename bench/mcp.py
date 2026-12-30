@@ -3,7 +3,7 @@ and that the tools find the same as the command line.
 
 usage: mcp.py BFFF [DIR]    DIR: a folder to compare on, besides the small one made here
 """
-import json, os, random, subprocess, sys, tempfile, threading, time
+import errno, json, os, random, re, subprocess, sys, tempfile, threading, time
 
 NEW = "2026-07-28"
 OLD = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -103,8 +103,12 @@ def make_tree(d):
         with open(p, "w", encoding="utf-8") as f:
             f.write(text)
     for name in [b"bad\nname\x1b.txt", b"bad\xff.txt"]:  # the second is not UTF-8 and is left out
-        with open(os.path.join(os.fsencode(d), name), "wb") as f:
-            f.write(b"oddfile \xff\xfe line\n")
+        try:
+            with open(os.path.join(os.fsencode(d), name), "wb") as f:
+                f.write(b"oddfile \xff\xfe line\n")
+        except OSError as e:
+            if e.errno != errno.EILSEQ:  # APFS refuses names that are not UTF-8
+                raise
     with open(os.path.join(d, "outside.txt"), "w") as f:
         f.write("placeholder\n")
     os.remove(os.path.join(d, "outside.txt"))
@@ -188,6 +192,9 @@ def wrong_calls(program, d):
         ("grep", {}, "`pattern` is missing"), ("grep", {"pattern": ""}, "is empty"), ("grep", {"pattern": "a\nb"}, "one line"),
         ("find_files", {"query": "a " * 501}, "longer than"), ("grep", {"pattern": "a" * 1001}, "longer than"), ("grep", {"pattern": "a", "filter": "a " * 501}, "longer than"),
         ("find_files", {"query": "café"}, "only have ASCII"), ("grep", {"pattern": "x", "filter": "*.{ts,tsx}"}, "is a glob"), ("grep", {"query": "x"}, "no argument `query`"),
+        ("grep", {"or": ["x"]}, "`pattern` is missing"), ("grep", {"pattern": "x", "or": "y"}, "has to be a list"), ("grep", {"pattern": "x", "or": ["y", 1]}, "each text in `or` has to be a string"),
+        ("grep", {"pattern": "x", "or": ["y", ""]}, "a text in `or` is empty"), ("grep", {"pattern": "x", "or": ["a\nb"]}, "one line"), ("grep", {"pattern": "x", "or": ["y"] * 21}, "more than 20"),
+        ("grep", {"pattern": "x", "or": ["a" * 1001]}, "longer than"),
     ]:
         text, note, failed = s.call(tool, **args)
         check(failed and text == "" and words in note, f"{tool} {args}: {note}")
@@ -228,7 +235,15 @@ def results(program, d):
     # why nothing was found
     hint = lambda **a: s.call("grep", **a)[1].partition("files.")[2]
     check("without capital letters" in hint(pattern="netCLIENT") and hint(pattern="netQQZZ") == hint(pattern="qqzz") == hint(pattern="NetClient", filter="*.c") == hint(pattern="Über") == "", "a hint about case")
+    check("in `or`" in hint(pattern="NetClient|Button") and hint(pattern="NetClient|Button", **{"or": ["qqzz"]}) == hint(pattern="done|x", **{"or": ["export"]}) == "", "a hint about regular expressions")
     check("whole filter" in hint(pattern="export", filter="src/net/ src/ui/") and hint(pattern="qqzz", filter="src/net/") == "", "a hint about the filter")
+    # several texts, each with its own case
+    either = lambda *texts, **a: s.call("grep", pattern=texts[0], **{"or": list(texts[1:])}, **a)
+    check(either("class NetClient", "BUTTON =", "button =", filter="src/")[:2] == ("src/ui/button.tsx\n1: export const Button = 1 // net\n\nsrc/net/client.ts\n1: export class NetClient {}\n", "2 matching lines, these are all. None has `BUTTON =`. Some do when case is ignored: search without capital letters."), f"several texts: {either('class NetClient', 'BUTTON =', 'button =', filter='src/')}")
+    check(either("qqzz", "ab|c")[:2] == ("", s.call("grep", pattern="qqzz")[1]), "none of several texts")
+    check(either("needle", "qqzz", "NetClient")[1].endswith("there are more: offset 50."), "what is absent shows on the last page only")
+    check(either("needle 499", "qqzz", "ab`c")[1].endswith("these are all. None has `qqzz` or `ab`c`."), "absent texts")
+    check(either("needle 7")[0] == grep(pattern="needle 7") == s.call("grep", pattern="needle 7", **{"or": None})[0], "an empty list")
     # nothing outside the folder
     check(grep(pattern="root:") == "", "links are not followed")
     long = grep(pattern="findme").splitlines()[1]
@@ -269,13 +284,14 @@ def same_as_cli(program, d, seed, indexed):
             want = [x.split("\t", 2)[2] for x in cli(program, "find", d, q, "--limit", "60").splitlines()]
             got = s.call("find_files", query=q, limit=30)[0].splitlines() + s.call("find_files", query=q, limit=30, offset=30)[0].splitlines()
             check(got == want, f"find {q!r}: {got[:5]} {want[:5]}")
-        compared = 0
+        compared = both = 0
         for _ in range(12):
             try:
                 with open(os.path.join(d, rng.choice(paths)), encoding="utf-8") as f:
-                    words = [w for w in f.read(20000).split() if w.isalnum() and len(w) > 3]
+                    start = f.read(20000)
             except (OSError, UnicodeDecodeError):
                 continue
+            words = [w for w in start.split() if w.isalnum() and len(w) > 3]
             if not words:
                 continue
             w = rng.choice(words)
@@ -283,7 +299,26 @@ def same_as_cli(program, d, seed, indexed):
             want = [x for x in cli(program, "grep", d, w, "--limit", "40").splitlines()][:40]
             check(not failed and len(want) > 0 and same_lines(text, want), f"grep {w!r}: {note}")
             compared += 1
-        check(compared > 5, f"only {compared} greps to compare")
+            # several words show the lines that one search for each shows
+            names = sorted(set(re.findall(r"\w{10,}", start)))
+            some, want, most = [], set(), rng.randint(2, 4)
+            for w in rng.sample(names, min(len(names), 8)):
+                if len(some) == most: break
+                lines = cli(program, "grep", d, w, "--limit", "0").splitlines()
+                if len(lines) <= 500:
+                    some.append(w)
+                    want |= {tuple(x.split(":", 2)[:2]) for x in lines}
+            if len(some) > 1:
+                got, at = [], 0
+                while at is not None:
+                    text, note, _ = s.call("grep", pattern=some[0], limit=200, offset=at, **{"or": some[1:]})
+                    for block in filter(None, text.split("\n\n")):
+                        path, *lines = block.splitlines()
+                        got += [(path, x.split(":")[0]) for x in lines]
+                    at = int(note.split("offset ")[1].split(".")[0]) if "there are more" in note else None
+                check(len(set(got)) == len(got) and set(got) == want, f"grep {some}: {len(got)} lines instead of {len(want)}")
+                both += 1
+        check(compared > 5 and both > 5, f"only {compared} and {both} greps to compare")
         s.end()
 
 
@@ -293,7 +328,7 @@ def garbage(program, d, seed):
     s = Server(program, d)
     s.greet()
     good = [json.dumps(m, ensure_ascii=False).encode() for m in [
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grep", "arguments": {"pattern": "NetClient é", "filter": "*.ts !test src/", "limit": 5, "offset": 1}}},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "grep", "arguments": {"pattern": "NetClient é", "filter": "*.ts !test src/", "limit": 5, "offset": 1, "or": ["export", "Button"]}}},
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "find_files", "arguments": {"query": "client.ts:12 \\*x", "limit": "5"}, "_meta": META}},
         {"jsonrpc": "2.0", "id": "x", "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}]]
     for i in range(3000):
@@ -315,11 +350,16 @@ def garbage(program, d, seed):
     s.end()
 
 
-def with_context(files, pattern, before, after, limit, offset):
+def has(line, text):
+    """Whether `text` is on the line; without capital letters in it, case is ignored."""
+    return text in (line.lower() if text == text.lower() else line)
+
+
+def with_context(files, texts, before, after, limit, offset):
     """What grep has to answer, made in a plain way: the text and where the next page starts.
-    `files`: names and contents, newest first; lines with the pattern are short."""
+    `files`: names and contents, newest first; lines with one of `texts` are short."""
     cut = lambda l: (l[:200] + b"..." if len(l) > 200 else l).decode()
-    places = [(name, lines, i) for name, text in files for lines in [text.split(b"\n")] for i, l in enumerate(lines) if pattern in l]
+    places = [(name, lines, i) for name, text in files for lines in [text.split(b"\n")] for i, l in enumerate(lines) if any(has(l, t) for t in texts)]
     out, last, shown = "", None, -1
     for k in range(offset, min(offset + limit, len(places))):
         if len(out.encode()) >= 30_000:
@@ -363,7 +403,7 @@ def context(program, seed):
                 for page in range(25):
                     if at is None: break
                     text, note, failed = s.call("grep", pattern="needle", limit=limit, offset=at, **({"context": before} if before == after else {"after": after} if not before else {"context": before, "after": after}))
-                    want, more = with_context(files, b"needle", before, after, limit, at)
+                    want, more = with_context(files, [b"needle"], before, after, limit, at)
                     check(not failed and text == want, f"seed {seed}, context {before} {after}, limit {limit}, offset {at}: {text!r} instead of {want!r}")
                     check((f"there are more: offset {more}." in note) if more else "these are all" in note, f"{note} instead of {more}")
                     check("without context" not in note, note)
@@ -371,6 +411,64 @@ def context(program, seed):
                     if page == 5 and more: at += rng.randrange(100)
         s.end()
     check(pages > 20, f"only {pages} pages")
+
+
+def several_texts(program, seed):
+    """Any of several texts, on random files, with and without an index of their contents."""
+    rng = random.Random(seed)
+    words = [b"alpha", b"Alpha", b"ALPHA", b"alphabet", b"betalpha", b"beta", b"Beta max", b"x", b"xx", b"a=b", b"{}"]
+    used = rng.sample(words, 6)
+    some = lambda: rng.choice([w for w in words if w not in (b"x", b"xx")] + [b"x", b"nowhere", b"No Where", b"AlphaBet", b"betA MAX"])
+    pages = missing = other_case = 0
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as cache:
+        files = []
+        for i in range(10):
+            text = b"\n".join(b" ".join(rng.choices(used + [b"filler"] * 60, k=rng.randint(0, 9))) for _ in range(rng.choice([1, 9, 40, 300]))) + b"\n"
+            if i == 5: text += (b"filler " * 200 + b"\n") * 400 + b"xx Beta max\n"  # searched in pieces
+            files.insert(0, (f"f{i}.txt", text))
+            p = os.path.join(d, f"f{i}.txt")
+            with open(p, "wb") as f: f.write(text)
+            os.utime(p, (1_700_000_000 + i,) * 2)
+        every = [l for _, text in files for l in text.split(b"\n")]
+        distinct = set(every)
+        for args in [], ["--threads", "1"], ["--indexed"]:
+            s = Server(program, d, *args, env={**CLI_ENV, "XDG_CACHE_HOME": cache})
+            s.greet()
+            for _ in range(30):
+                texts = [some() for _ in range(rng.randint(1, 7))]
+                before, after, limit, at = rng.choice([0, 0, 2]), rng.choice([0, 3]), rng.choice([5, 200]), rng.choice([0, 0, 9])
+                text, note, failed = s.call("grep", pattern=texts[0].decode(), context=before, after=after, limit=limit, offset=at, **{"or": [t.decode() for t in texts[1:]]})
+                want, more = with_context(files, texts, before, after, limit, at)
+                check(not failed and text == want, f"seed {seed}, {args}, {texts}, context {before} {after}, limit {limit}, offset {at}: {text!r} instead of {want!r}")
+                check((f"there are more: offset {more}." in note) if more else "these are all" in note or "No line matches" in note, f"{note} instead of {more}")
+                # what is said about absent texts
+                absent = [t for t in texts if not any(has(l, t) for l in distinct)]
+                all_seen = sum(any(has(l, t) for t in texts) for l in every) <= at + limit
+                named = all_seen and 0 < len(absent) < len(texts)
+                check((f" None has `{'` or `'.join(t.decode() for t in absent)}`." in note) if named else "None has" not in note, f"{texts}: {note}")
+                lower = all_seen and any(t != t.lower() and has(l, t.lower()) for t in absent for l in distinct)
+                check(("case is ignored" in note) == lower, f"{texts}: {note}")
+                pages, missing, other_case = pages + 1, missing + named, other_case + lower
+            s.end()
+    return pages, missing, other_case
+
+
+def far_apart(program):
+    """Texts that lie across the pieces in which large files are read, and in files that several threads search."""
+    with tempfile.TemporaryDirectory() as d:
+        for i in range(60):
+            text = b"filler\n" * 37_440 + b"." * (64 - i) + b"a longer text" + b"\nfiller" * 10 if i < 16 else b"word%dx\n" % i
+            p = os.path.join(d, f"f{i:02}.txt")
+            with open(p, "wb") as f: f.write(text)
+            os.utime(p, (1_800_000_000 - i,) * 2)
+        s = Server(program, d, "--threads", "4")
+        s.greet()
+        found = lambda *texts: s.call("grep", pattern=texts[0], **{"or": list(texts[1:])})
+        text, note, _ = found("zq", "a longer text")
+        check([l for l in text.splitlines() if ".txt" in l] == [f"f{i:02}.txt" for i in range(16)] and note.endswith("None has `zq`."), f"across pieces: {text} {note}")
+        for _ in range(20):
+            check(found("word16x", "word40x", "word59x", "word58x") == ("f16.txt\n1: word16x\n\nf40.txt\n1: word40x\n\nf58.txt\n1: word58x\n\nf59.txt\n1: word59x\n", "4 matching lines, these are all.", False), "in many files")
+        s.end()
 
 
 def context_limits(program):
@@ -393,8 +491,8 @@ def replaced_file(program):
     from must be one version of it, or there are no lines around them."""
     versions = [b"abc\nneedle\nlast\n", b"\n\n\n\nneedle\nlast\n"[:17], b"one\nneedle\nmore\n", b"first\nneedle\nx\nx"[:17]]
     check(len({len(v) for v in versions}) == 1, "all of one size, so that only their contents tell")
-    whole = {with_context([("f.txt", v)], b"needle", 30, 30, 50, 0)[0] for v in versions}
-    bare = {with_context([("f.txt", v)], b"needle", 0, 0, 50, 0)[0] for v in versions}
+    whole = {with_context([("f.txt", v)], [b"needle"], 30, 30, 50, 0)[0] for v in versions}
+    bare = {with_context([("f.txt", v)], [b"needle"], 0, 0, 50, 0)[0] for v in versions}
     seen = [0, 0]
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory(dir=os.path.dirname(d)) as other:
         def write(i):
@@ -470,6 +568,9 @@ def main():
             garbage(program, d, seed)
         for seed in range(12):
             context(program, seed)
+        pages, missing, other_case = map(sum, zip(*(several_texts(program, seed) for seed in range(6))))
+        check(missing > 20 and other_case > 20, f"{pages} pages, {missing} with absent texts, {other_case} with texts in another case")
+        far_apart(program)
         context_limits(program)
         replaced_file(program)
         shrinking_file(program)

@@ -42,12 +42,20 @@ const BINARY_EXTS: [str; 148] = [
     "joblib", "glb", "blend", "blp", "dia", "bcmap", "pb", "parquet", "arrow", "suo",
 ]
 
-/// Directories fff prunes when the root is not inside a git repository (`IGNORED_DIRS`, Linux).
+/// Directories fff prunes when the root is not inside a git repository (`IGNORED_DIRS`).
 const IGNORED_DIRS: [str; 16] = [
     "node_modules", "__pycache__", "venv", ".venv", "target/debug", "target/release",
     "target/rust-analyzer", "target/criterion", "go/pkg/mod", ".cargo/registry",
     ".rustup/toolchains", ".gradle/caches", ".m2/repository", ".npm/_cacache", ".pub-cache",
     ".local/state",
+]
+
+/// What fff prunes on top of `IGNORED_DIRS` on macOS: caches and app data.
+const IGNORED_DIRS_MACOS: [str; 14] = [
+    "Library/Application Support", "Library/Caches", "Library/Containers", "Library/Group Containers",
+    "Library/pnpm", "Library/Metadata", "Library/Developer/CoreSimulator", "Library/Android",
+    "Library/Logs", "Library/Daemon Containers", "Library/Trial", "Library/Preferences",
+    "Library/Messages", "Library/IdentityServices",
 ]
 
 pub const MAX_INDEXABLE_FILE_SIZE: u64 = 2097152
@@ -142,6 +150,19 @@ priv fn repository_in(dir: str) -> Option<std.sys.FileKind> needs { std.sys.Fs }
     if git is .None && exists(std.path.join(dir, ".jj")) { .Some(.Dir) } else { git }
 }
 
+/// `path`, a resolved folder, in the letter case and Unicode form that the file system stores. macOS
+/// finds a folder under other spellings too; fff's `canonicalize` answers with the stored one, which
+/// ignore rules and a worktree's record are compared with. Elsewhere `path` comes back as it is.
+priv fn as_stored(path: str) -> str needs { std.sys.Fs } {
+    if std.sys.pal_watch_darwin_canonical(path) is .Some(stored) {
+        // that function drops the mount point of the data volume, which `realpath(3)`, and so
+        // `canonicalize`, keeps
+        let dropped = std.text.ascii_lower_str(path).starts_with("/system/volumes/data/") && !stored.starts_with("/System/Volumes/Data/")
+        return if dropped { "/System/Volumes/Data$stored" } else { stored.clone() }
+    }
+    path.clone()
+}
+
 /// The ignore rules that `root`, a resolved path, gets from the folders above it and from the user's
 /// own ignore file.
 priv fn rules_above(root: str, user: GlobalIgnore) -> walk.RootIgnore needs { std.sys.Fs } {
@@ -202,7 +223,21 @@ priv struct Site {
     details: Details
 }
 
-priv const MAX_PATH: u64 = 4095
+/// The longest whole path the system opens: `PATH_MAX` without the closing NUL.
+priv fn max_path() -> u64 { if std.os.target() is .MacOs { 1023 } else { 4095 } }
+
+/// Whether bfff picks thread counts of its own: on a Mac, unless BLOOD_THREADS says how many there
+/// are. It picks much as fff does there.
+pub fn picks_threads() -> bool needs { std.sys.Env } {
+    std.os.target() is .MacOs && std.sys.Env.var_non_empty("BLOOD_THREADS") is .None
+}
+
+/// Threads to walk folders and to read every file: half of the cores on a Mac, what fff indexes
+/// with. On an M3 Pro, walking with all 11 cores took about 1.3 times as long as with 5.
+pub fn file_threads() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    let all = std.tasks.Tasks.width()
+    if picks_threads() { std.num.min(all, std.num.max(all / 2, 2)) } else { all }
+}
 
 /// A folder that waits for a worker, with the ignore rules that hold in the folder above it.
 priv struct Errand {
@@ -255,17 +290,22 @@ priv fn Walker.new() -> Walker {
     }
 }
 
-/// Reads the ignore files of the folder that was listed last.
-priv fn Walker.add_rules(mut w: Walker, dir: std.os.DirFd, found: walk.DirMeta) needs { std.os.Libc } {
+/// Reads the ignore files of the folder that was listed last. fff looks each of them up by its
+/// whole path, and does without one that is too long for the system (`room`, as in `Site`).
+priv fn Walker.add_rules(mut w: Walker, dir: std.os.DirFd, found: walk.DirMeta, room: u64) needs { std.os.Libc } {
     let dots = found
     // fff does not know `.rgignore`
     dots.has_rgignore = false
     // see `repository_in`
     dots.local_git = .None
+    // bytes left for a name in this folder
+    let left = std.u64.saturating_sub(room, w.path.len())
+    if ".ignore".len() > left { dots.has_ignore = false }
+    if ".gitignore".len() > left { dots.has_gitignore = false }
     let jj = false
     for i in 0..w.items.len() {
         let it = w.items[i]
-        if it.len < 3 || it.len > 4 || w.names.byte(it.off.to_u64()) != '.' { continue }
+        if it.len < 3 || it.len > 4 || it.len.to_u64() > left || w.names.byte(it.off.to_u64()) != '.' { continue }
         let name = w.names.view_range(it.off.to_u64(), (it.off + it.len).to_u64())
         jj = jj || std.bytes.eq(name, b".jj")
         if !std.bytes.eq(name, b".git") { continue }
@@ -279,6 +319,8 @@ priv fn Walker.add_rules(mut w: Walker, dir: std.os.DirFd, found: walk.DirMeta) 
         }
     }
     if jj && dots.local_git is .None { dots.local_git = .Some(.Dir) }
+    // still a repository, but its `info/exclude` is out of reach (`Other` reads no file)
+    if ".git/info/exclude".len() > left && dots.local_git is .Some(.Dir) { dots.local_git = .Some(.Other) }
     let rel = w.path[0..std.u64.saturating_sub(w.path.len(), 1)]
     let _ = w.rules.extend_in_dir_options(dir, rel, rel, dots, walk.GitIgnorePolicy.RepoOnly, walk.IgnoreOptions.default(), mut w.errors)
     w.part.skipped += w.errors.len()
@@ -303,7 +345,7 @@ priv fn Walker.enter(mut w: Walker, folder: u32, site: Site, root: std.os.DirFd)
     defer std.os.DirFd.close_quiet(move dir)
     let listed = try walk.list_dir_raw(dir, walk.RawListConfig { sort_entries: !(site.details is .Nothing), nul_terminate: true }, |_name| { true }, mut w.raw, mut w.names, mut w.items)
     match listed {
-        .Ok(dots) => w.add_rules(dir, dots),
+        .Ok(dots) => w.add_rules(dir, dots, site.room),
         .Err(_) => {
             w.part.skipped += 1
             return
@@ -456,6 +498,20 @@ fn Index.cmp_paths(ix: Index, a: u32, b: u32) -> Ordering {
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
 
+/// The text of the file at `path`, if it is a short one.
+priv fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is .File) || st.len > 65536 { return .None }
+    .Some(std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None })
+}
+
+/// The folder that the `.git` file at `path` names, as written there.
+priv fn named_by(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = small_text(path) ?? ""
+    if !text.starts_with("gitdir:") { return .None }
+    .Some(text[7..text.len()].trim().clone())
+}
+
 /// Whether libgit2 would open `dir`'s `.git`: a folder with the parts every repository has, or
 /// the file of a linked worktree or a submodule, which names such a folder.
 priv fn has_repository(dir: str) -> bool needs { std.sys.Fs } {
@@ -464,30 +520,81 @@ priv fn has_repository(dir: str) -> bool needs { std.sys.Fs } {
     if st.kind is .Dir {
         return exists(std.path.join(git, "HEAD")) && exists(std.path.join(git, "objects")) && exists(std.path.join(git, "refs"))
     }
-    if !(st.kind is .File) || st.len > 65536 { return false }
-    let text = std.sys.Fs.read_text(git) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
-    if !text.starts_with("gitdir:") { return false }
-    exists(std.path.join(std.path.join(dir, text[7..text.len()].trim()), "HEAD"))
+    if named_by(git) is .Some(named) { return exists(std.path.join(std.path.join(dir, named), "HEAD")) }
+    false
+}
+
+/// For a linked worktree, the folder that libgit2 takes for its working folder: the one that holds
+/// the path which its repository, the resolved folder `gitdir`, has on record for the worktree's
+/// `.git`. That record is taken as written: a symbolic link in it is not followed, and it may well be
+/// out of date after a move. `.None` if `gitdir` is not a linked worktree's.
+priv fn worktree_folder(gitdir: str) -> Option<str> needs { std.sys.Fs } {
+    let common = small_text(std.path.join(gitdir, "commondir")) ?? ""
+    if common.len() == 0 { return .None }
+    let shared = std.sys.Fs.resolve(std.path.join(gitdir, std.text.trim_end(common))) catch { std.sys.IoError { .. } => return .None }
+    if shared == gitdir { return .None }
+    if !exists(std.path.join(gitdir, "gitdir")) { return .None }
+    let text = std.text.trim_end(small_text(std.path.join(gitdir, "gitdir")) ?? "")
+    // an empty record names no folder, so nothing lies in it
+    if text.len() == 0 { return .Some("") }
+    let path = if text.starts_with("/") { text } else { std.path.normalize(std.path.join(gitdir, text)) }
+    let work = std.path.parent(path) catch { NotFound { .. } => return .Some("") }
+    .Some(work)
+}
+
+/// The names along a path, without the empty ones and `.`.
+priv fn names_in(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name: str in std.text.split(path, "/") {
+        if name.len() > 0 && name != "." { out.push(name.clone()) }
+    }
+    out
+}
+
+/// `Path::starts_with` for a resolved path: name by name, so `..` in `folder` matches nothing.
+priv fn lies_in(path: str, folder: str) -> bool {
+    if !folder.starts_with("/") { return false }
+    let (inner, outer) = (names_in(path), names_in(folder))
+    if outer.len() > inner.len() { return false }
+    for i in 0..outer.len() {
+        if inner[i] != outer[i] { return false }
+    }
+    true
 }
 
 /// Whether `root` lies in the working folder of the repository found in `dir`; both are resolved
-/// paths. The two differ when `.git` is a symbolic link: as in libgit2, the working folder is then
-/// the one that holds the folder it leads to.
+/// paths. As in libgit2, a linked worktree's working folder is the one its repository has on record,
+/// and a `.git` that is a symbolic link works in the folder that holds what it leads to.
 priv fn works_in(dir: str, root: str) -> bool needs { std.sys.Fs } {
     let git = std.path.join(dir, ".git")
     let target = std.sys.Fs.resolve(git) catch { std.sys.IoError { .. } => return false }
-    if target == git { return true }
     let st = std.sys.Fs.stat(target) catch { std.sys.IoError { .. } => return false }
-    if !(st.kind is .Dir) { return true }
-    let work = std.path.parent(target) catch { NotFound { .. } => return false }
-    work == "/" || root == work || root.starts_with("$work/")
+    let folder = st.kind is .Dir
+    // the repository itself: what `.git` leads to, or the folder that a `.git` file names
+    let gitdir = as_stored(if folder { target.clone() } else {
+        std.sys.Fs.resolve(std.path.join(dir, named_by(target) ?? "")) catch { std.sys.IoError { .. } => return false }
+    })
+    if worktree_folder(gitdir) is .Some(work) { return lies_in(root, work) }
+    if !folder || target == git { return true }
+    let work = std.path.parent(gitdir) catch { NotFound { .. } => return false }
+    lies_in(root, work)
+}
+
+priv fn grafts_in_reach(dir: str) -> bool needs { std.sys.Fs } {
+    let git = std.path.join(dir, ".git")
+    if std.path.join(git, "info/grafts").len() <= max_path() { return true }
+    // (a `gitdir:` file leads elsewhere)
+    let st = std.sys.Fs.stat(git) catch { std.sys.IoError { .. } => return true }
+    !(st.kind is .Dir)
 }
 
 /// Whether `root`, a resolved path, lies in a git repository.
 priv fn in_git_repo(root: str) -> bool needs { std.sys.Fs } {
     let dir = root.clone()
     while true {
-        if has_repository(dir) { return works_in(dir, root) }
+        // libgit2 reads `.git/info/grafts` as it opens a repository, and gives the repository up
+        // (it looks no further up) if that path is too long for the system
+        if has_repository(dir) { return grafts_in_reach(dir) && works_in(dir, root) }
         let up = std.path.parent(dir) catch { NotFound { .. } => return false }
         if up.len() == 0 || up == dir { return false }
         dir = up
@@ -535,7 +642,7 @@ pub fn Index.list(root: str) -> Index needs { std.sys.Fs, std.sys.Env, std.os.Li
 priv fn build_index(root: str, details: Details) -> Index needs { std.sys.Fs, std.sys.Env, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
     // a missing or unreadable root is an error, not an empty index
     // (the root itself may be a symbolic link; the walk does not follow any below it)
-    let resolved = std.sys.Fs.resolve(root)?
+    let resolved = as_stored(std.sys.Fs.resolve(root)?)
     let root_stat = std.sys.Fs.stat(resolved)?
     if !(root_stat.kind is .Dir) {
         fail std.sys.IoError { path: root.clone(), kind: std.sys.IoKind.Invalid }
@@ -550,11 +657,16 @@ priv fn build_index(root: str, details: Details) -> Index needs { std.sys.Fs, st
         for i in 0..IGNORED_DIRS.len() {
             excludes.push(walk.Glob.parse("**/${IGNORED_DIRS[i]}/"))
         }
+        if std.os.target() is .MacOs {
+            for i in 0..IGNORED_DIRS_MACOS.len() {
+                excludes.push(walk.Glob.parse("**/${IGNORED_DIRS_MACOS[i]}/"))
+            }
+        }
     }
     let above = rules_above(resolved, GlobalIgnore.load())
     let top = std.os.DirFd.open_path_bytes(resolved, true) catch { std.os.Errno { code } => fail std.sys.io_of(code, root) }
     defer std.os.DirFd.close_quiet(move top)
-    let workers = std.tasks.Tasks.width()
+    let workers = file_threads()
     let hunt = Hunt {
         errands: std.sync.Channel.unbounded(),
         waiting: std.sync.Atomic.new(1),
@@ -562,7 +674,7 @@ priv fn build_index(root: str, details: Details) -> Index needs { std.sys.Fs, st
         spare: if workers > 1 { workers * 2 } else { 0 },
     }
     let _ = hunt.errands.send(Errand { path: [], rules: walk.DirIgnore.root(above.in_repo) })
-    let room = std.u64.saturating_sub(MAX_PATH, if resolved == "/" { 1 } else { resolved.len() + 1 })
+    let room = std.u64.saturating_sub(max_path(), if resolved == "/" { 1 } else { resolved.len() + 1 })
     let site = Site { root: resolved, room, git, above, excludes, exts, details }
     let parts: Vec<WalkPart> = std.tasks.run_workers(workers) { _w =>
         let w = Walker.new()

@@ -12,8 +12,12 @@ fff's time runs from creating an instance until it reports that the files, or th
 are indexed. bfff's is the one it prints. fff indexes on half of the cores it may use, so it is
 measured with as many cores as bfff and with as many threads.
 
-Environment: ROUNDS (15), THREADS (4), CPUS (cores in the order to use them; twice THREADS),
-WHAT ("paths contents").
+On macOS (the library is c-lib-aarch64-apple-darwin.dylib there) no process can be held to cores, and
+fff indexes on half of the machine's cores whatever it is told. So there is one column, nothing is
+pinned, and bfff is given as many threads as fff uses. The output says so.
+
+Environment: ROUNDS (15), WHAT ("paths contents"), and on Linux THREADS (4) and CPUS (cores in the
+order to use them; twice THREADS).
 """
 import ctypes, os, re, statistics as st, subprocess, sys, time
 
@@ -44,13 +48,20 @@ def once(library, directory, contents):
 if sys.argv[1] == "--once": once(sys.argv[2], sys.argv[3], sys.argv[4] == "contents")
 
 library, bfff = map(os.path.abspath, sys.argv[1:3])
-rounds, threads = int(os.environ.get("ROUNDS", "15")), int(os.environ.get("THREADS", "4"))
-cpus = os.environ.get("CPUS", ",".join(map(str, sorted(os.sched_getaffinity(0))))).split(",")
-if len(cpus) < 2 * threads: sys.exit(f"{2 * threads} cores needed, for {threads} threads of fff")
+rounds = int(os.environ.get("ROUNDS", "15"))
+MAC = sys.platform == "darwin"
+if MAC:
+    threads = max(os.cpu_count() // 2, 2)  # background_thread_count in fff-core/src/parallelism.rs
+    if os.environ.get("THREADS", str(threads)) != str(threads): sys.exit(f"THREADS cannot be chosen on macOS: fff indexes on {threads} threads here")
+else:
+    threads = int(os.environ.get("THREADS", "4"))
+    cpus = os.environ.get("CPUS", ",".join(map(str, sorted(os.sched_getaffinity(0))))).split(",")
+    if len(cpus) < 2 * threads: sys.exit(f"{2 * threads} cores needed, for {threads} threads of fff")
 
 
 def run(cores, *command):
-    p = subprocess.run(["taskset", "-c", ",".join(cpus[:cores]), *command], capture_output=True, text=True, env={**os.environ, "BLOOD_THREADS": str(threads)})
+    pin = [] if MAC else ["taskset", "-c", ",".join(cpus[:cores])]
+    p = subprocess.run([*pin, *command], capture_output=True, text=True, env={**os.environ, "BLOOD_THREADS": str(threads)})
     if p.returncode: sys.exit(p.stderr)
     return p
 
@@ -66,17 +77,24 @@ def ours(directory, what):
     return int(re.search(r"(?m)^index_ns\t(\d+)", run(threads, bfff, "index", directory, *extra).stderr)[1]) / 1e6
 
 
-print(f"Milliseconds, fff's released library → bfff, medians of {rounds}. bfff: {threads} threads on {threads} cores.\n")
-print(f"| | fff, {threads} cores | fff, {threads} threads |\n|---|---|---|")
+if MAC:
+    print(f"Milliseconds, fff's released library → bfff, medians of {rounds}. Cores were not pinned: macOS cannot hold a process to cores. "
+          f"fff indexes on {threads} threads here (half of all {os.cpu_count()} cores) whatever it is told, so bfff is given {threads}.\n")
+    print(f"| | {threads} threads each |\n|---|---|")
+else:
+    print(f"Milliseconds, fff's released library → bfff, medians of {rounds}. bfff: {threads} threads on {threads} cores.\n")
+    print(f"| | fff, {threads} cores | fff, {threads} threads |\n|---|---|---|")
 for directory in map(os.path.realpath, sys.argv[3:]):
     for what in os.environ.get("WHAT", "paths contents").split():
         title = {"paths": "index", "contents": "index of paths and contents"}[what]
-        tools = [lambda: fff(threads, directory, what), lambda: fff(2 * threads, directory, what), lambda: ours(directory, what)]
-        times = [[], [], []]
+        # Linux: fff on as many cores as bfff, then on twice as many, which gives it as many threads. macOS: one, unpinned
+        tools = [lambda cores=cores: fff(cores, directory, what) for cores in ([threads] if MAC else [threads, 2 * threads])]
+        tools.append(lambda: ours(directory, what))
+        times = [[] for _ in tools]
         for i in range(rounds + 1):
-            for k in range(3):
-                k = (i + k) % 3
+            for k in range(len(tools)):
+                k = (i + k) % len(tools)
                 ms = tools[k]()
                 if i: times[k].append(ms)  # the first round fills the operating system's cache
-        a, b, c = map(st.median, times)
-        print(f"| {os.path.basename(directory)}: {title} | {a:.1f} → {c:.1f}, **{a / c:.2f}x** | {b:.1f} → {c:.1f}, **{b / c:.2f}x** |", flush=True)
+        *theirs, c = map(st.median, times)
+        print(f"| {os.path.basename(directory)}: {title} | " + " | ".join(f"{a:.1f} → {c:.1f}, **{a / c:.2f}x**" for a in theirs) + " |", flush=True)

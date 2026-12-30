@@ -24,6 +24,8 @@ priv const MAX_RESULTS: u64 = 200
 priv const MAX_OFFSET: u64 = 100_000
 /// For each text argument: the search takes time for every word, in every file.
 priv const MAX_TEXT: u64 = 1000
+/// Texts to look for next to the pattern: each takes time in every file.
+priv const MAX_OR: u64 = 20
 /// Longer lines are cut to about this many bytes around the match.
 priv const MAX_LINE_SHOWN: u64 = 200
 /// Lines before and after each match.
@@ -32,7 +34,7 @@ priv const MAX_CONTEXT: u64 = 50
 priv const MAX_ANSWER: u64 = 30_000
 
 /// A model reads all of this in every session, so it is short.
-priv const TOOLS: str = r#"[{"name":"find_files","title":"Find files","description":"Find files by name or path, best match first. The search is fuzzy: letters may be missing or wrong. Files that git ignores are left out.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Parts of the name or path, for example `usrcontroler` or `net client`. Can be narrowed down in the same string with `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path) and `!test` (not in the path). No other globs. Empty: the files changed last."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"20 by default"},"offset":{"type":"integer","minimum":0,"description":"how many results to skip, for the next page"}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"grep","title":"Search in files","description":"Find the lines that contain a text, in the files changed last first. The text is taken literally, it is not a regular expression. Without capital letters in it, case is ignored. Files that git ignores and binary files are left out.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","description":"the text, within one line"},"filter":{"type":"string","description":"Which files to search, by default all. Separated by spaces, and a path has to fit all of them: `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path), `client` (in the path), `!test` (not in the path). No other globs."},"context":{"type":"integer","minimum":0,"maximum":50,"description":"how many lines to show before and after each match, 0 by default"},"after":{"type":"integer","minimum":0,"maximum":50,"description":"how many lines to show after each match, by default as many as `context`. Alone it shows, for example, a function from its declaration on."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"how many matching lines, 50 by default"},"offset":{"type":"integer","minimum":0,"description":"how many matching lines to skip, for the next page"}},"required":["pattern"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+priv const TOOLS: str = r#"[{"name":"find_files","title":"Find files","description":"Find files by name or path, best match first. The search is fuzzy: letters may be missing or wrong. Files that git ignores are left out.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Parts of the name or path, for example `usrcontroler` or `net client`. Can be narrowed down in the same string with `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path) and `!test` (not in the path). No other globs. Empty: the files changed last."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"20 by default"},"offset":{"type":"integer","minimum":0,"description":"how many results to skip, for the next page"}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"grep","title":"Search in files","description":"Find the lines that contain a text, or any of several, in the files changed last first. A text is taken literally, it is not a regular expression. Without capital letters in it, case is ignored. Files that git ignores and binary files are left out.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","description":"the text, within one line"},"or":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"More texts to look for in the same call, in place of `a|b`: lines with any of them are shown too."},"filter":{"type":"string","description":"Which files to search, by default all. Separated by spaces, and a path has to fit all of them: `*.ts` (one of several extensions is enough), `src/net/` (a folder anywhere in the path), `client` (in the path), `!test` (not in the path). No other globs."},"context":{"type":"integer","minimum":0,"maximum":50,"description":"how many lines to show before and after each match, 0 by default"},"after":{"type":"integer","minimum":0,"maximum":50,"description":"how many lines to show after each match, by default as many as `context`. Alone it shows, for example, a function from its declaration on."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"how many matching lines, 50 by default"},"offset":{"type":"integer","minimum":0,"description":"how many matching lines to skip, for the next page"}},"required":["pattern"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
 
 /// What is wrong with a call, in words that help the model to repair it.
 priv struct BadCall { msg: str }
@@ -51,7 +53,7 @@ priv struct Asker {
 }
 
 /// `bfff mcp [DIR] [--indexed] [--threads N]`
-priv fn mcp_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn mcp_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.HostTelemetry, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
     let has_dir = args.len() > 1 && !args[1].starts_with("--")
     let all: Vec<str> = ["mcp", if has_dir { args[1].clone() } else { "." }]
     let from: u64 = if has_dir { 2 } else { 1 }
@@ -259,15 +261,48 @@ priv fn check_names(args: std.json.Value, known: [str]) fails { BadCall } {
 }
 
 priv fn text_arg(args: std.json.Value, name: str, needed: bool) -> str fails { BadCall } {
-    if args.get_view(name) is .Some(v) && !v.is_null() {
-        if v.as_str() is .Some(text) {
-            if text.len() > MAX_TEXT { fail BadCall { msg: "`$name` is longer than $MAX_TEXT bytes" } }
-            return text
-        }
-        fail BadCall { msg: "`$name` has to be a string" }
-    }
+    if args.get_view(name) is .Some(v) && !v.is_null() { return text_in(v, "`$name`")? }
     if needed { fail BadCall { msg: "`$name` is missing" } }
     ""
+}
+
+priv fn text_in(v: std.json.Value, what: str) -> str fails { BadCall } {
+    let .Some(text) = v.as_str() else { fail BadCall { msg: "$what has to be a string" } }
+    if text.len() > MAX_TEXT { fail BadCall { msg: "$what is longer than $MAX_TEXT bytes" } }
+    text
+}
+
+/// What `grep` looks for: `pattern`, then the texts in `or`.
+priv fn grep_texts(args: std.json.Value) -> Vec<str> fails { BadCall } {
+    let texts: Vec<str> = [text_arg(args, "pattern", true)?]
+    if args.get_view("or") is .Some(v) && !v.is_null() {
+        if !v.is_array() { fail BadCall { msg: "`or` has to be a list of strings" } }
+        if v.len() > MAX_OR { fail BadCall { msg: "`or` has more than $MAX_OR texts" } }
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(one) { texts.push(text_in(one, "each text in `or`")?) }
+        }
+    }
+    for i in 0..texts.len() {
+        let what = if i == 0 { "`pattern`" } else { "a text in `or`" }
+        if texts[i].len() == 0 { fail BadCall { msg: "$what is empty" } }
+        if texts[i].contains("\n") { fail BadCall { msg: "$what has to be within one line" } }
+    }
+    texts
+}
+
+/// `texts` in lower case, without those that this does not change or that have capital letters of
+/// other alphabets.
+priv fn lowered(texts: Vec<str>) -> Vec<Finder> {
+    let out: Vec<Finder> = []
+    for i in 0..texts.len() {
+        if !any_uppercase(texts[i]) { continue }
+        let small = std.bytes.Bytes.new()
+        small.push_str(texts[i])
+        let n = small.len()
+        lower_all(mut small.slice_mut(0, n))
+        if !any_uppercase(small) { out.push(Finder.new(small, true)) }
+    }
+    out
 }
 
 /// Models also send `20.0` and `"20"`.
@@ -325,10 +360,11 @@ priv fn mcp_find(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
 }
 
 priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { BadCall, std.sys.IoError } {
-    check_names(args, ["pattern", "filter", "context", "after", "limit", "offset"])?
-    let pattern = text_arg(args, "pattern", true)?
-    if pattern.len() == 0 { fail BadCall { msg: "`pattern` is empty" } }
-    if pattern.contains("\n") { fail BadCall { msg: "`pattern` has to be within one line" } }
+    check_names(args, ["pattern", "or", "filter", "context", "after", "limit", "offset"])?
+    let texts = grep_texts(args)?
+    let finders: Vec<Finder> = []
+    // each text with its own case, so that the lines are those of one search for each
+    for i in 0..texts.len() { finders.push(literal(texts[i])) }
     // a word that is no constraint has to be in the path
     let q = Query.parse("${text_arg(args, "filter", false)?} x", true)
     no_glob(q.constraints)?
@@ -347,27 +383,26 @@ priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
     let cache = ContentCache.none(ix)
     if indexed { use_saved_index(s.flags, ix, mut cache) }
     // one more, to know whether there is a next page
-    let o = GrepOptions { page_limit: offset + limit + 1, max_matches_per_file: 0, threads: thread_count(s.flags) }
-    let r = grep_literal(ix, mut cache, pattern, q.constraints, o, mut reader)
-    let hint = ""
-    if r.unsupported.len() == 0 && r.lines.matches.len() == 0 {
-        if r.filtered == 0 && q.constraints.len() > 0 {
-            hint = " No path fits the whole filter: every folder and word in it has to be in the path, only extensions are alternatives."
-        } else if any_uppercase(pattern) {
-            let small = std.bytes.Bytes.new()
-            small.push_str(pattern)
-            let n = small.len()
-            lower_all(mut small.slice_mut(0, n))
-            // capital letters of other alphabets would still be there
-            if !any_uppercase(small) && grep_literal(ix, mut cache, small, q.constraints, GrepOptions { page_limit: 1, threads: o.threads }, mut reader).lines.matches.len() > 0 {
-                hint = " Some do when case is ignored: write the pattern without capital letters."
-            }
+    let o = GrepOptions { page_limit: offset + limit + 1, max_matches_per_file: 0, threads: grep_threads(s.flags) }
+    let r = grep_literal(ix, mut cache, finders, q.constraints, o, mut reader)
+    let count = r.lines.matches.len()
+    // the texts that are nowhere, which is known once every file was searched
+    let absent: Vec<str> = []
+    if count < o.page_limit {
+        for i in 0..texts.len() {
+            if (r.lines.present >> i) & 1 == 0 { absent.push(texts[i].clone()) }
         }
     }
+    let hint = if count > 0 && absent.len() > 0 { " None has `${std.text.join(absent, "` or `")}`." } else { "" }
+    if r.filtered == 0 && q.constraints.len() > 0 {
+        hint = " No path fits the whole filter: every folder and word in it has to be in the path, only extensions are alternatives."
+    } else if grep_literal(ix, mut cache, lowered(absent), q.constraints, GrepOptions { page_limit: 1, threads: o.threads }, mut reader).lines.matches.len() > 0 {
+        hint = "$hint Some do when case is ignored: search without capital letters."
+    } else if count == 0 && texts.len() == 1 && texts[0].contains("|") {
+        hint = " The pattern is taken literally, also `|`: put further texts in `or`."
+    }
     ContentCache.close(move cache)
-    if r.unsupported.len() > 0 { fail BadCall { msg: r.unsupported.clone() } }
 
-    let count = r.lines.matches.len()
     let start = std.num.min(offset, count)
     let end = std.num.min(offset + limit, count)
     let k = start
@@ -417,7 +452,7 @@ priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
     }
     let shown = k - start
     let answer = if count == 0 {
-        "No line matches in ${r.filtered} files.$hint"
+        "No line matches in ${r.filtered} files."
     } else if count > k {
         "$shown matching lines, there are more: offset $k."
     } else {
@@ -425,7 +460,7 @@ priv fn mcp_grep(s: McpServer, args: std.json.Value, mut text: std.bytes.Bytes) 
     }
     let unread = if r.lines.unreadable > 0 { " ${r.lines.unreadable} files could not be read." } else { "" }
     let bare = if changed > 0 { " $changed files changed during the search and are shown without context." } else { "" }
-    "$answer$unread$bare${skipped_note(ix)}"
+    "$answer$hint$unread$bare${skipped_note(ix)}"
 }
 
 /// Whether a line that starts with `line` starts at `at`.

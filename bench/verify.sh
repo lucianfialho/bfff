@@ -72,6 +72,20 @@ grep_pages() {
     done
   done
 }
+grep_any() {
+  # fff runs as its plugins do: only then it leaves out every file with a NUL byte. It counts the
+  # files searched after its index has ruled some out, so those counts are cut off.
+  local cut=$'s/^(Q.*)(\t[0-9]+){4}$/\\1/' # a real tab: not every sed reads \t
+  python3 "$HERE/gen_grep.py" "$dir" "$w/paths" $((GREP_N / 2)) 22 any > "$w/a50"
+  head -n $((GREP_N / 5)) "$w/a50" > "$w/a1"; head -n 5 "$w/a50" > "$w/a1000000"
+  for lim in 50 1 1000000; do
+    "$FFFREF" grep "$dir" --queries "$w/a$lim" --any --limit $lim --product | sed -E "$cut" > "$w/r.a$lim"
+    for how in "threads 1" "threads 4" content-index; do
+      "$BFFF" grep "$dir" --queries "$w/a$lim" --any --limit $lim --$how | sed -E "$cut" > "$w/b.a$lim"
+      check "$name: grep for several texts, page of $lim, --$how" "$w/r.a$lim" "$w/b.a$lim" "$(count Q "$w/r.a$lim") queries, $(count M "$w/r.a$lim") match rows"
+    done
+  done
+}
 
 all=$WORK/result.txt; : > "$all"
 for seed in 1 2 3 4; do python3 "$HERE/fuzz_index.py" "$FFFREF" "$BFFF" $seed "$TREES" > "$WORK/trees$seed.log" 2>&1 & done; wait
@@ -88,13 +102,13 @@ for dir in "$@"; do
   check "$name: index (paths, sizes, mtimes, binary flags, order)" "$w/r.idx" "$w/b.idx" "$files files, $(cut -f3 "$w/r.idx" | sort -u | wc -l) mtimes" | tee -a "$all"
   cut -f1 "$w/r.idx" > "$w/paths"
   python3 "$HERE/gen_queries.py" "$w/paths" "$FUZZY_N" 11 > "$w/q.txt"
-  for part in matcher fuzzy pages current grep_pages; do
-    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
-    $part > "$w/$part.log" 2>&1 &
+  for part in matcher fuzzy pages current grep_pages grep_any; do
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n 2>/dev/null || sleep 1; done # macOS's bash 3.2 has no wait -n
+    { $part > "$w/$part.log" 2>&1; echo "$name: $part done at ${SECONDS}s"; } &
   done
   wait
-  cat "$w"/{matcher,fuzzy,pages,current,grep_pages}.log | tee -a "$all"
+  cat "$w"/{matcher,fuzzy,pages,current,grep_pages,grep_any}.log | tee -a "$all"
   [ "$(grep -c 'indexed the contents' "$w/indexed.log")" = 1 ] || echo "FAIL  $name: the content index was not saved once and then used" | tee -a "$all"
-  u=$(cat "$w"/b.fz1 "$w"/b.g50 | count U -); [ "$u" -gt 0 ] && echo "FAIL  $name: $u queries reported unsupported by the port" | tee -a "$all"
+  u=$(cat "$w"/b.fz1 "$w"/b.g50 "$w"/b.a50 | count U -); [ "$u" -gt 0 ] && echo "FAIL  $name: $u queries reported unsupported by the port" | tee -a "$all"
 done
 if [ -s "$all" ] && ! grep -qv '^PASS' "$all"; then echo "ALL IDENTICAL"; else echo "DIFFERENCES FOUND"; exit 1; fi

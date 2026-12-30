@@ -5,7 +5,7 @@ namespace bfff
 // so both implementations can be diffed and timed with the same script.
 
 /// The same as in `package.blood`; CI compares them.
-const VERSION: str = "0.6.0"
+const VERSION: str = "0.7.0"
 
 const USAGE: str = """
 bfff: fff (fuzzy file finder + grep) ported to Blood
@@ -15,7 +15,7 @@ bfff: fff (fuzzy file finder + grep) ported to Blood
   bfff mcp [DIR]        [--indexed] [--threads N]
   bfff index DIR [--content-index]
   bfff fuzzy DIR --queries FILE [--iters N] [--limit N] [--current FILE] [--threads N] [--quiet] [--listed]
-  bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--content-index | --indexed]
+  bfff grep  DIR --queries FILE [--iters N] [--limit N] [--threads N] [--quiet] [--any] [--content-index | --indexed]
   bfff frizbee PATHS_FILE NEEDLE MAX_TYPOS [--scalar] [--lanes L]
   bfff lanes
   bfff --version
@@ -25,12 +25,12 @@ file it is in, and shows at most 200 lines per file unless the limit is 0.
 --indexed keeps an index of the files' contents in the user's cache folder (~/.cache/bfff) and
 reads only the files that can match or have changed since. The results are the same.
 mcp serves find and grep for DIR, by default the current folder, to an AI agent on stdin/stdout.
-Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2: fff's fuzzy scores depend on
-the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
+Fuzzy commands also take --lanes auto|avx512|avx512-novbmi|avx2|neon: fff's fuzzy scores depend
+on the SIMD width it picks for the CPU, and bfff follows it. `bfff lanes` prints this CPU's choice.
 """
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.sys.HostTelemetry.Live, walk.DarwinBulkSys, std.tasks.PoolTasks } {
         run() catch {
             std.sys.IoError { path, kind } => {
                 std.sys.Stdio.eprintln("bfff: i/o error: $path")
@@ -44,7 +44,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.HostTelemetry, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "lanes" {
         let line = std.bytes.Bytes.new()
@@ -91,13 +91,17 @@ priv struct Flags {
     current: str = ""
     quiet: bool = false
     listed: bool = false
+    any: bool = false
     content_index: bool = false
     indexed: bool = false
     lanes: Lanes
+    /// The performance cores of a Mac, 0 elsewhere.
+    fast_cores: u64 = 0
 }
 
-priv fn parse_flags(args: Vec<str>) -> Flags {
-    let f = Flags { dir: args[1].clone(), lanes: Lanes.detect() }
+priv fn parse_flags(args: Vec<str>) -> Flags needs { std.sys.HostTelemetry } {
+    let fast: u64 = if std.os.target() is .MacOs { std.sys.HostTelemetry.sample().perf_cpus.to_u64() } else { 0 }
+    let f = Flags { dir: args[1].clone(), lanes: Lanes.detect(), fast_cores: fast }
     let i: u64 = 2
     while i < args.len() {
         let a = args[i]
@@ -105,6 +109,8 @@ priv fn parse_flags(args: Vec<str>) -> Flags {
             f.quiet = true
         } else if a == "--listed" {
             f.listed = true
+        } else if a == "--any" {
+            f.any = true
         } else if a == "--content-index" {
             f.content_index = true
         } else if a == "--indexed" {
@@ -153,6 +159,12 @@ priv fn number(v: str, mut ok: bool) -> u64 {
 /// `--threads 0` (the default) means every pool thread.
 priv fn thread_count(f: Flags) -> u64 needs { std.tasks.Tasks } {
     if f.threads == 0 { std.tasks.Tasks.width() } else { f.threads }
+}
+
+/// The same for grep, which reads files. To search, fff takes the performance cores of a Mac.
+priv fn grep_threads(f: Flags) -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    let all = std.tasks.Tasks.width()
+    if f.threads > 0 { f.threads } else if picks_threads() && f.fast_cores > 0 { std.num.min(all, f.fast_cores) } else { all }
 }
 
 priv fn median_min(mut v: Vec<u64>) -> (u64, u64) {
@@ -249,7 +261,7 @@ priv fn grep_cmd(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio,
     // nothing searches these files a second time
     let cache = ContentCache.none(ix)
     if f.indexed { use_saved_index(f, ix, mut cache) }
-    let o = GrepOptions { page_limit: f.limit, threads: thread_count(f) }
+    let o = GrepOptions { page_limit: f.limit, threads: grep_threads(f) }
     if f.limit == 0 {
         // like `find`: 0 means no limit
         o.page_limit = std.u64.MAX
@@ -309,8 +321,13 @@ priv fn search_once(ix: Index, q: Query, listing: bool, o: SearchOptions) needs 
     let _ = r.hits.len().black_box()
 }
 
-priv fn grep_once(ix: Index, mut cache: ContentCache, q: Query, o: GrepOptions, mut reader: Reader) needs { std.sys.Fs, std.tasks.Tasks } {
-    let r = grep(ix, mut cache, q, o, mut reader)
+/// The lines with any of `texts`, or if there are none, the answer to `q`.
+priv fn grep_either(ix: Index, mut cache: ContentCache, q: Query, texts: Vec<str>, o: GrepOptions, mut reader: Reader) -> GrepResult needs { std.sys.Fs, std.tasks.Tasks } {
+    if texts.len() > 0 { multi_grep(ix, mut cache, texts, q.constraints, o, mut reader) } else { grep(ix, mut cache, q, o, mut reader) }
+}
+
+priv fn grep_once(ix: Index, mut cache: ContentCache, q: Query, texts: Vec<str>, o: GrepOptions, mut reader: Reader) needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = grep_either(ix, mut cache, q, texts, o, mut reader)
     let _ = r.lines.matches.len().black_box()
 }
 
@@ -364,13 +381,22 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     let reader = Reader.new(ix)
     let cache = ContentCache.new(ix)
     if f.content_index { cache.use_index(ContentIndex.build(ix)) } else if f.indexed { use_saved_index(f, ix, mut cache) }
-    let threads = thread_count(f)
+    let threads = grep_threads(f)
     let lines = text.lines()
     for li in 0..lines.len() {
         let line = lines[li]
-        let q = Query.parse(line, true)
+        let query = line
+        let texts: Vec<str> = []
+        if f.any {
+            // constraints and the texts, with tabs between them
+            let tab = std.bytes.find_byte(line, 0, line.len(), '\t')
+            query = "${line[0..tab]} x"
+            let rest = "${line[std.num.min(tab + 1, line.len())..line.len()]}"
+            for part: str in std.text.split(rest, "\t") { texts.push(part.clone()) }
+        }
+        let q = Query.parse(query, true)
         let o = GrepOptions { page_limit: f.limit, threads }
-        let r = grep(ix, mut cache, q, o, mut reader)
+        let r = grep_either(ix, mut cache, q, texts, o, mut reader)
         if r.unsupported.len() > 0 {
             out.push_str("U\t$line\t${r.unsupported}\n")
             continue
@@ -378,11 +404,11 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         let med: u64 = 0
         let min: u64 = 0
         if f.iters > 0 {
-            for w in 0..2 { grep_once(ix, mut cache, q, o, mut reader) }
+            for w in 0..2 { grep_once(ix, mut cache, q, texts, o, mut reader) }
             let times: Vec<u64> = Vec.with_capacity(f.iters)
             for it in 0..f.iters {
                 let t0 = std.perf.now_ns()
-                grep_once(ix, mut cache, q, o, mut reader)
+                grep_once(ix, mut cache, q, texts, o, mut reader)
                 times.push(std.perf.now_ns() - t0)
             }
             let (a, b) = median_min(mut times)
@@ -397,11 +423,7 @@ priv fn grep_batch(f: Flags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
                 out.push_bytes(ix.path(m.file))
                 out.push_str("\t${m.line}\t${m.col}\t${m.byte_offset}\t")
                 // highlight ranges, then length and FNV-1a hash of the (lossy UTF-8) line text
-                for j in 0..m.span_count.to_u64() {
-                    let start = r.lines.span_start(m, j)
-                    let end = std.num.min(start + r.pattern_len, m.text_len.to_u64())
-                    out.push_str("$start-$end;")
-                }
+                for j in 0..m.span_count.to_u64() { out.push_str("${r.lines.span_start(m, j)}-${r.lines.span_end(m, j)};") }
                 let shown = std.text.from_utf8_lossy(r.lines.line(m))
                 out.push_str("\t${shown.len()}\t${fnv1a(shown)}\n")
             }

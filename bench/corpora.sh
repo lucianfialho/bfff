@@ -7,11 +7,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=$1; shift
 [ $# -gt 0 ] || set -- vscode linux
 mkdir -p "$dir"
+sum=sha256sum; command -v sha256sum > /dev/null || sum="shasum -a 256" # not every macOS has sha256sum
 
 get() { # name url sha256
   if [ -e "$dir/$1" ]; then echo "$dir/$1 exists"; return; fi
   curl -fsSL --retry 3 -o "$dir/$1.tar" "$2"
-  echo "$3  $dir/$1.tar" | sha256sum -c -
+  echo "$3  $dir/$1.tar" | $sum -c -
   mkdir "$dir/$1.part"
   tar xf "$dir/$1.tar" -C "$dir/$1.part" --strip-components=1
   rm "$dir/$1.tar"

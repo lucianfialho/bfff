@@ -86,6 +86,7 @@ fn main() {
     let mut queries = String::new();
     let mut show = true;
     let mut product = false;
+    let mut any = false;
     let mut i = 3;
     while i < a.len() {
         match a[i].as_str() {
@@ -96,6 +97,8 @@ fn main() {
             "--queries" => { queries = std::fs::read_to_string(&a[i + 1]).unwrap(); i += 1 }
             "--quiet" => show = false,
             "--product" => product = true,
+            // each line has constraints and the texts to look for, with tabs between them
+            "--any" => any = true,
             // fff indexes on half of the cores unless told otherwise
             "--all-cores" => fff_search::set_full_parallel_indexing(true),
             other => panic!("unknown arg {other}"),
@@ -152,21 +155,24 @@ fn main() {
         }
         "grep" => {
             for q in queries.lines() {
-                let query = parse_grep_query(q);
+                let mut texts: Vec<&str> = if any { q.split('\t').collect() } else { vec![] };
+                let line = if any { format!("{} x", texts.remove(0)) } else { q.to_string() };
+                let query = parse_grep_query(&line);
                 let options = GrepSearchOptions {
                     max_file_size: 10 * 1024 * 1024,
                     mode: GrepMode::PlainText,
                     page_limit: limit,
                     ..Default::default()
                 };
-                let r = p.grep(&query, &options);
+                let search = || if any { p.multi_grep(&texts, &query.constraints, &options) } else { p.grep(&query, &options) };
+                let r = search();
                 let (mut med, mut min) = (0, 0);
                 if iters > 0 {
-                    for _ in 0..2 { black_box(p.grep(&query, &options)); }
+                    for _ in 0..2 { black_box(search()); }
                     let mut v = Vec::with_capacity(iters);
                     for _ in 0..iters {
                         let t = Instant::now();
-                        black_box(p.grep(&query, &options));
+                        black_box(search());
                         v.push(t.elapsed().as_nanos());
                     }
                     (med, min) = stats(v);

@@ -9,7 +9,7 @@
   <img alt="Linux kernel sources, 4 threads. Finding a file by name takes 67 ms with ripgrep and fzf, 29 ms with bfff. Searching every file for a word that is nowhere takes 314 ms with ripgrep, 255 ms with bfff and 100 ms with its saved index. The fuzzy search alone takes 24 ms in fff and 9.7 ms in bfff." src="./assets/speed-light.svg" width="760">
 </picture>
 
-Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 6,700 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
+Typo-resistant path search and plain-text content search over an in-memory file index, with fff's ranking and query language. About 7,300 lines of Blood, no `std.Unsafe`, and one dependency: Blood's own `walk` package.
 
 On two large repositories its output is **byte-identical** to fff's for every query in [`bench/verify.sh`](./bench/verify.sh), and [measured on 6 CPUs](#benchmarks) with 4 threads:
 
@@ -43,14 +43,33 @@ tar xzf bfff-linux-x86_64.tar.gz
 ./bfff-linux-x86_64/bfff find ~/src/vscode "editr service"
 ```
 
+For a Mac with Apple Silicon and macOS 15 or newer:
+
+```sh
+curl -fsSLO https://github.com/ManzoliW/bfff/releases/latest/download/bfff-macos-arm64.tar.gz
+tar xzf bfff-macos-arm64.tar.gz
+./bfff-macos-arm64/bfff find ~/src/vscode "editr service"
+```
+
+Releases up to 0.7.0 do not have this file. A later release gets it once its checks on a Mac have passed, which can be after the Linux file is out; if the download fails, [build bfff yourself](#build).
+
+The program is not notarized by Apple. If a browser downloaded it, macOS does not start it until you run `xattr -d com.apple.quarantine bfff-macos-arm64/bfff`; `curl`, as above, leaves no such mark. Intel Macs are not supported: Blood has no release for them.
+
+What differs from Linux:
+
+- Outside a git repository, bfff also skips what fff skips on a Mac: caches and app data such as `Library/Caches` and `Library/Application Support`.
+- macOS opens paths of at most 1,023 bytes, not 4,095. As in fff, a folder past that is not read, and a file past it is listed but its contents are not searched.
+- It walks folders and builds the content index with half of the cores, and `grep` searches with one thread for each core of the fastest kind, unless `--threads` says otherwise. `BLOOD_THREADS` replaces both defaults and caps `--threads`.
+- All [speed](#benchmarks) and memory numbers here are from Linux.
+
 ### Build
 
-Or build it yourself with Blood 0.0.25 and Clang 16 or newer:
+Or build it yourself with Blood 0.0.25 and Clang 16 or newer (on a Mac, with the Xcode Command Line Tools):
 
 ```sh
 git clone https://github.com/ManzoliW/bfff && cd bfff
 blood pkg fetch                 # once: downloads the walk package
-blood test --release            # 31 tests, on optimized code
+blood test --release            # 40 tests (39 on Linux), on optimized code
 blood build -o bfff-bin         # release build
 ```
 
@@ -74,7 +93,7 @@ Prints `path:line:column:text`, at most 200 lines per file. `--limit 0` shows ev
 
 To search the same folder often, add `--indexed`. The first such command also saves an index of the files' contents in `~/.cache/bfff`, and later ones read only the files that can match or have changed since. The output is the same. The index is built again when more than 5% of the files have changed; you can delete it at any time.
 
-Both commands take `--limit N` (default: 50) and `--threads N` (default: all cores), and print control characters in names and lines as `\xNN`. Files and folders that cannot be read are counted on stderr.
+Both commands take `--limit N` (default: 50) and `--threads N`, the threads that search (default: all cores; for `grep` on a Mac, one per core of the fastest kind), and print control characters in names and lines as `\xNN`. Files and folders that cannot be read are counted on stderr.
 
 ### Constraints
 
@@ -96,12 +115,13 @@ Other globs, such as `**/*.rs` and `{a,b}`, are rejected with an error.
 ### Profile-guided build
 
 Optional profile-guided build (needs Clang's profiling runtime, `libclang_rt.profile`, and
-`llvm-profdata`):
+`llvm-profdata`; a Mac's Command Line Tools have both, and the second is run as
+`xcrun llvm-profdata`):
 
 ```sh
 blood build --pgo generate=/tmp/pgo -o bfff-train
 ./bfff-train fuzzy ~/src/vscode --queries queries.txt > /dev/null   # any representative run
-llvm-profdata merge -o /tmp/pgo/merged.profdata /tmp/pgo/*.profraw
+llvm-profdata merge -o /tmp/pgo/merged.profdata /tmp/pgo/*.profraw   # on a Mac: xcrun llvm-profdata ...
 blood build --pgo use=/tmp/pgo/merged.profdata -o bfff-bin
 ```
 
@@ -129,13 +149,14 @@ For clients with a configuration file:
 | Tool | Arguments | Answer |
 |---|---|---|
 | `find_files` | `query` with the [constraints](#constraints) above, `limit` (20, at most 200), `offset` | Paths, best match first |
-| `grep` | `pattern`, always taken literally; `filter`: constraints, or words that have to be in the path; `context`: lines before and after each match, and `after`: lines after it (0, at most 50); `limit` (50, at most 200), `offset` | Matching lines with their numbers (`12: `), grouped by file, newest files first, and the lines around them (`13- `). Lines over 200 bytes are cut, around the match if they have one. An answer ends after about 30 KB and says where the next one starts |
+| `grep` | `pattern`, always taken literally; `or`: up to 20 more texts, for the lines with any of them; `filter`: constraints, or words that have to be in the path; `context`: lines before and after each match, and `after`: lines after it (0, at most 50); `limit` (50, at most 200), `offset` | Matching lines with their numbers (`12: `), grouped by file, newest files first, and the lines around them (`13- `). Lines over 200 bytes are cut, around the match if they have one. An answer ends after about 30 KB and says where the next one starts |
 
 The texts can have up to 1,000 bytes.
 
 - **Results are never out of date.** Every call lists the folder again. On the laptop below, with VS Code's 21,933 files, `find_files` answers in 8 ms and `grep` in 10–55 ms, with or without the lines around a match. The slowest is a pattern with capital letters that is not found: bfff then looks whether it is there in lower case, and says so.
 - **Lines around a match save opening files.** We asked Claude Code (Sonnet 5.6) four questions about small functions and their callers in VS Code's sources, twice each, with and without `context` and `after`. It opened files 7 times instead of 44 and took 108 seconds instead of 150. One question, about 13 places in 12 files, makes up most of that; for the other three it was 4 times instead of 12, and 51 seconds instead of 64. For questions about whole classes it opened the file either way.
-- **Nothing runs between calls**: no watcher, no index to refresh. The process then holds about 20 MB.
+- **Several words in one call.** `or` shows the lines that a search for each word would show, each line once. The answer names the words that are nowhere. On the laptop, five words took 42 ms in one call and 188 ms in five. Claude Code uses it unasked: for two questions about many names, it made 27 searches instead of 54. The time and cost of the sessions stayed about the same, because it had already sent several searches at once.
+- **Nothing runs between calls**: no watcher, no index to refresh. The process then holds about 20 MB. After matches in very large files it is more, because each thread keeps a buffer of the largest file it has read: up to 140 MB on the laptop, with 16 threads and a source file of 8 MB in VS Code, or 79 MB with `--threads 4`.
 - **The tools only read**, and only files below the folder. bfff makes no network connections. [`SECURITY.md`](./SECURITY.md) has the details.
 - `--indexed` works as [for `grep`](#search-contents): a search that finds nothing took 18 ms instead of 41, and the process held up to 34 MB.
 - It speaks MCP 2026-07-28 and the four versions before it, over stdin and stdout.
@@ -295,6 +316,8 @@ bench/bench.py vscode=corpora/vscode linux=corpora/linux > results.md
 bench/rivals.py vscode=corpora/vscode linux=corpora/linux   # needs rg and fzf
 ```
 
+On a Mac neither script can pin a program to cores, so a number of threads is not a number of cores there. `bench.py` gives bfff as many threads as fff picks for itself, and says so in its output.
+
 The [Benchmark workflow](./.github/workflows/bench.yml) does the same on GitHub.
 
 </details>
@@ -306,7 +329,9 @@ The [Benchmark workflow](./.github/workflows/bench.yml) does the same on GitHub.
 
 [`bench/verify.sh`](./bench/verify.sh) runs both programs on the same inputs and compares their complete output byte for byte. The reference is `bench/fffref`, a small Rust program that calls the real `fff-search` and `neo_frizbee` crates and prints results in the same line format as bfff.
 
-[CI](./.github/workflows/ci.yml) runs it on every pull request, on VS Code 1.151.1 (21,933 files) and Linux 7.4 (96,822 files). GitHub's machine had AVX-512 with VBMI. On a laptop with AVX2, where some of fff's scores are different, every check also passes on VS Code, and the index and file search checks on Linux. The third layout, AVX-512 without VBMI, has not been compared on real hardware.
+[CI](./.github/workflows/ci.yml) runs it on every pull request, on VS Code 1.151.1 (21,933 files) and Linux 7.4 (96,822 files). GitHub's machine had AVX-512 with VBMI. On a laptop with AVX2, where some of fff's scores are different, every check also passes on VS Code, and the index and file search checks on Linux. The third x86-64 layout, AVX-512 without VBMI, has not been compared on real hardware.
+
+On a Mac with Apple Silicon and macOS 27, where both programs use the NEON layout, every check in the table below passed on both repositories. There the Linux sources are 96,809 files: 13 pairs of names differ only in case, and the disk keeps one file of each pair. That is a Mac's default volume format; one that tells names apart by case has not been tried. A [second workflow](./.github/workflows/macos.yml) is set up to run the whole script on macOS 15.
 
 | Check | VS Code | Linux |
 |---|---|---|
@@ -323,7 +348,7 @@ The unit tests run on both the unoptimized and the optimized build. 0.3.1 also p
 
 The four grep checks also run with `--content-index` and with a saved index (`--indexed`), and must give the same output as fff.
 
-It also compares the index on 400 random folder trees with nested and broken repositories, worktrees, submodules, Jujutsu workspaces, links, odd names, and ignore files at every level and in git's configuration ([`bench/fuzz_index.py`](./bench/fuzz_index.py)). In each of them, searches that look up sizes and times late must find the same as searches of the complete index. [`bench/fuzz_grep.py`](./bench/fuzz_grep.py) compares grep on 100 folders of random files, many of them binary, with fff running as in its plugins. [`bench/hostile.sh`](./bench/hostile.sh) needs no fff: it gives bfff endless files, named pipes, unreadable folders, 1,500 nested folders and similar input, and checks that it answers in time and says what it could not read. [`bench/fuzz_saved.py`](./bench/fuzz_saved.py) saves content indexes, then changes the files in ways that are easy to miss (same size and time, swapped, renamed over, linked, rewritten while they are indexed) or damages the index, and compares every grep with one that uses no index.
+It also compares the index on 400 random folder trees with nested and broken repositories, worktrees (some of them moved), submodules, Jujutsu workspaces, links, odd names, and ignore files at every level and in git's configuration ([`bench/fuzz_index.py`](./bench/fuzz_index.py)). In each of them, searches that look up sizes and times late must find the same as searches of the complete index. [`bench/fuzz_grep.py`](./bench/fuzz_grep.py) compares grep on 100 folders of random files, many of them binary, with fff running as in its plugins. [`bench/hostile.sh`](./bench/hostile.sh) needs no fff: it gives bfff endless files, named pipes, unreadable folders, 1,500 nested folders (400 on a Mac) and similar input, and checks that it answers in time and says what it could not read. [`bench/fuzz_saved.py`](./bench/fuzz_saved.py) saves content indexes, then changes the files in ways that are easy to miss (same size and time, swapped, renamed over, linked, rewritten while they are indexed) or damages the index, and compares every grep with one that uses no index.
 
 The queries come from each repository's own paths and contents: substrings, subsequences, typos, case changes, several words, constraints and location suffixes. Queries that bfff rejects (see [what is ported](#what-is-ported)) are left out.
 
@@ -382,7 +407,7 @@ A saved index stores a 64-bit stamp for each file, made from its path, size, ino
 - **Smith-Waterman keeps one column, not the matrix.** frizbee keeps the full score matrix
   for its highlight API; search only needs the previous chunk column, and the end column is
   tracked while scoring.
-- **Scores follow fff's SIMD layout.** frizbee scores a path in chunks as wide as the vectors it picks for the CPU, and for matches with long gaps the score depends on that width. bfff has the three x86-64 layouts from AVX2 up (AVX2, AVX-512, and AVX-512 with VBMI) and picks the one fff would; `bfff lanes` prints it. A scalar model of the lanes backs needles over 500 bytes and cross-checks the SIMD kernels in the tests.
+- **Scores follow fff's SIMD layout.** frizbee scores a path in chunks as wide as the vectors it picks for the CPU, and for matches with long gaps the score depends on that width. bfff has the three x86-64 layouts from AVX2 up (AVX2, AVX-512, and AVX-512 with VBMI) and the aarch64 one (NEON, which Apple Silicon runs: 16 u8 or 8 u16 lanes, and a 16-byte prefilter for typos), and picks the one fff would; `bfff lanes` prints it. A scalar model of the lanes backs needles over 500 bytes and cross-checks the SIMD kernels in the tests.
 - **Vector reinterpretation** (i16 lanes to bytes for cross-lane shifts) is written as a
   store/load on a stack array; the compiler folds it away.
 - **Grep results share two arenas** (line text, highlight columns) instead of one string and
@@ -406,12 +431,12 @@ Ported from fff `a43001f` (fff-search 0.12.1) and neo_frizbee 0.13.3.
 
 | Area | Ported | Not ported |
 |---|---|---|
-| Index | Parallel directory walk with fff's rules (dotfiles only inside a git repository, `.gitignore`, `.ignore`, `info/exclude` and the user's own ignore file, skipped dependency folders outside a repository), binary detection by extension and, for grep, by NUL bytes, fff's index order | File watcher and incremental updates, index snapshots/layers, symlink following |
+| Index | Parallel directory walk with fff's rules (dotfiles only inside a git repository, `.gitignore`, `.ignore`, `info/exclude` and the user's own ignore file, skipped dependency folders outside a repository, and on macOS caches and app data in `Library`), binary detection by extension and, for grep, by NUL bytes, fff's index order | File watcher and incremental updates, index snapshots/layers, symlink following |
 | Query syntax | Fuzzy text and multi-part text, `*.ext`, `dir/`, `/dir/`, `!negation`, `type:`, `status:` (parsed), location suffixes (`file:12`, `file(3,4)`), backslash escapes | Glob constraints (`**/*.rs`, `{a,b}`): rejected with an error |
-| Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (64 x u8 lanes and 32 x u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
+| Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (in the lane layout neo_frizbee picks for the CPU: 64, 32 or 16 u8 lanes and 32, 16 or 8 u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
 | Ranking | `score.rs`: multi-part scoring, filename bonuses (exact, fuzzy, entry-point files), directory distance to the current file, current-file penalty, path alignment bonus, tie-breaks, pagination | Frecency database, query-history ("combo") boost, git status and git recency boosts. All contribute zero, as in fff with no database and no repository |
 | Grep | Plain-text mode: smart case, rare-byte SIMD scan, content index (another design than fff's, see [below](#content-index)), one match per line with every highlight range, 512-byte display cut, 200 matches per file (no limit with `--limit 0`), page limit, newest-first scan order, literal retry when constraints swallowed the query, memory-mapped content cache with fff's budgets | Regex and fuzzy grep modes, multi-line patterns, context lines, definition classifier, keeping the content index up to date while files change, time budget/abort |
-| Other | Parallel search on `std.tasks` workers. The [MCP server](#ai-agents) is bfff's own | Directory search, mixed search, C/Node/Python/Lua bindings, fff's MCP server, Neovim plugin, Windows and macOS specifics |
+| Other | Parallel search on `std.tasks` workers. The [MCP server](#ai-agents) is bfff's own | Directory search, mixed search, C/Node/Python/Lua bindings, fff's MCP server, Neovim plugin, Windows specifics, and on macOS the exact sizes of fff's thread pools (bfff ranks file names on all cores, and its `grep` counts only the fastest kind of core, where fff counts every kind but the efficiency ones) and its larger memory-map thresholds |
 
 Known differences inside the ported area:
 
@@ -452,7 +477,7 @@ Bug reports and pull requests are welcome. Before you open one:
 
 ## Security
 
-`package.blood` limits the program to files, environment variables, its own output, threads and direct system calls. Blood code in it that started a process would not compile. Network code would only compile if it went through those system calls, which bfff uses for files and folders alone. [`SECURITY.md`](./SECURITY.md) says what is in scope, what bfff does about hostile folder trees, and where the limits are.
+`package.blood` limits the program to files, environment variables, its own output, threads and direct system calls. Blood code in it that started a process would not compile. Network code would only compile if it went through those system calls, which bfff uses for files and folders and, on a Mac, to count the fastest cores. [`SECURITY.md`](./SECURITY.md) says what is in scope, what bfff does about hostile folder trees, and where the limits are.
 
 ## License
 
