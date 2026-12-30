@@ -7,6 +7,7 @@ New: **Macs with Apple Silicon**, from macOS 15 on. A release also gets a ready-
 - Outside a git repository, bfff skips the folders in `Library` that fff skips on a Mac.
 - A whole path can be at most 1,023 bytes long there, the longest that macOS opens.
 - A root typed in another letter case or Unicode form than on disk is taken as the disk spells it, as in fff.
+- Threads are sized much as fff sizes them there: half of the cores walk folders and build the content index, and the performance cores run `grep`. With all of them these were slower on an M3 Pro. File search still ranks names on all cores.
 
 Fixed, compared with fff:
 

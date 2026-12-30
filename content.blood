@@ -293,10 +293,10 @@ priv fn keep(block: [u8], g: u64, mut left: [u64; 16]) {
 }
 
 /// Reads all files that a grep may search.
-pub fn ContentIndex.build(ix: Index) -> ContentIndex needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn ContentIndex.build(ix: Index) -> ContentIndex needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let count = (ix.count() + BLOCK_FILES - 1) / BLOCK_FILES
     let next = std.sync.Atomic.new(0u64)
-    let parts: Vec<Vec<(u64, Vec<u8>)>> = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), std.num.max(count, 1))) { _w =>
+    let parts: Vec<Vec<(u64, Vec<u8>)>> = std.tasks.run_workers(std.num.min(file_threads(), std.num.max(count, 1))) { _w =>
         let done: Vec<(u64, Vec<u8>)> = []
         let builder = BlockBuilder.new()
         let reader = Reader.new(ix)
@@ -503,7 +503,7 @@ priv fn read_tables(data: [u8], resolved: str, ix: Index, mut places: Vec<(u64, 
 
 /// Builds the index of `ix`, which is built with `Index.build_stamped`, and saves it at `path`.
 /// Whether that worked is in `saved`.
-pub fn ContentIndex.build_and_save(path: str, resolved: str, ix: Index, mut saved: bool) -> ContentIndex needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn ContentIndex.build_and_save(path: str, resolved: str, ix: Index, mut saved: bool) -> ContentIndex needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     saved = false
     // for the user alone: the index tells about the contents of their files
     let dir = std.path.parent(path) catch { NotFound { .. } => "/" }

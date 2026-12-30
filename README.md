@@ -59,6 +59,7 @@ What differs from Linux:
 
 - Outside a git repository, bfff also skips what fff skips on a Mac: caches and app data such as `Library/Caches` and `Library/Application Support`.
 - A whole path can be at most 1,023 bytes long, not 4,095. As in fff, the contents of files beyond that are not searched.
+- It walks folders and builds the content index with half of the cores, and `grep` searches on the performance cores unless `--threads` says otherwise. `BLOOD_THREADS` overrules both.
 - All [speed](#benchmarks) and memory numbers here are from Linux.
 
 ### Build
@@ -92,7 +93,7 @@ Prints `path:line:column:text`, at most 200 lines per file. `--limit 0` shows ev
 
 To search the same folder often, add `--indexed`. The first such command also saves an index of the files' contents in `~/.cache/bfff`, and later ones read only the files that can match or have changed since. The output is the same. The index is built again when more than 5% of the files have changed; you can delete it at any time.
 
-Both commands take `--limit N` (default: 50) and `--threads N` (default: all cores), and print control characters in names and lines as `\xNN`. Files and folders that cannot be read are counted on stderr.
+Both commands take `--limit N` (default: 50) and `--threads N`, the threads that search (default: all cores; on a Mac, the performance cores for `grep`), and print control characters in names and lines as `\xNN`. Files and folders that cannot be read are counted on stderr.
 
 ### Constraints
 
@@ -434,7 +435,7 @@ Ported from fff `a43001f` (fff-search 0.12.1) and neo_frizbee 0.13.3.
 | Fuzzy matcher | neo_frizbee's ASCII path: typo-tolerant prefilter, Smith-Waterman with affine gaps (in the lane layout neo_frizbee picks for the CPU: 64, 32 or 16 u8 lanes and 32, 16 or 8 u16 lanes), greedy fallback for haystacks over 1024 bytes, exact-match bonus, match end column | Unicode kernels: non-ASCII fuzzy text is rejected with an error. Match-index (highlight) output for file search |
 | Ranking | `score.rs`: multi-part scoring, filename bonuses (exact, fuzzy, entry-point files), directory distance to the current file, current-file penalty, path alignment bonus, tie-breaks, pagination | Frecency database, query-history ("combo") boost, git status and git recency boosts. All contribute zero, as in fff with no database and no repository |
 | Grep | Plain-text mode: smart case, rare-byte SIMD scan, content index (another design than fff's, see [below](#content-index)), one match per line with every highlight range, 512-byte display cut, 200 matches per file (no limit with `--limit 0`), page limit, newest-first scan order, literal retry when constraints swallowed the query, memory-mapped content cache with fff's budgets | Regex and fuzzy grep modes, multi-line patterns, context lines, definition classifier, keeping the content index up to date while files change, time budget/abort |
-| Other | Parallel search on `std.tasks` workers. The [MCP server](#ai-agents) is bfff's own | Directory search, mixed search, C/Node/Python/Lua bindings, fff's MCP server, Neovim plugin, Windows specifics, and on macOS the sizes of fff's thread pools (bfff uses all cores by default, efficiency cores too) and its larger memory-map thresholds |
+| Other | Parallel search on `std.tasks` workers. The [MCP server](#ai-agents) is bfff's own | Directory search, mixed search, C/Node/Python/Lua bindings, fff's MCP server, Neovim plugin, Windows specifics, and on macOS the exact sizes of fff's thread pools (bfff ranks file names on all cores, and its `grep` counts only the fastest kind of core, where fff counts every kind but the efficiency ones) and its larger memory-map thresholds |
 
 Known differences inside the ported area:
 

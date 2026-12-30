@@ -198,7 +198,7 @@ if MAC:
     print(f"Cores were not pinned: macOS cannot hold a process to cores, so the system puts each thread on a performance or an efficiency core, "
           f"and the threads column counts threads, not cores. fff sizes its two pools from the machine whatever it is told: here {SEARCH_POOL} threads "
           f"to search (one per core that is not an efficiency core) and {INDEX_POOL} to index (half of all {os.cpu_count()} cores). bfff is given the same "
-          f"counts, not its default of all {os.cpu_count()}. \"{INDEX_POOL}+{SEARCH_POOL}\" is {INDEX_POOL} threads to index, then {SEARCH_POOL} to search. "
+          f"counts rather than left to pick its own. \"{INDEX_POOL}+{SEARCH_POOL}\" is {INDEX_POOL} threads to index, then {SEARCH_POOL} to search. "
           f"fff's grep uses its whole search pool even with --threads 1, so no grep row has fewer. bfff asks for user-initiated priority on every thread "
           f"it starts; fff only on its pool threads, and its index walker starts threads of its own."
           + (f" No rows for THREADS {above}: above fff's search pool." if above else "") + "\n")
