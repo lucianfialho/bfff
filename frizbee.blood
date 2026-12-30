@@ -4,11 +4,11 @@ namespace bfff
 // prefilter + Smith-Waterman with affine gaps. frizbee's scores depend on the
 // SIMD lane count of the backend it picks at runtime (gaps are propagated in
 // doubling steps inside one vector plus one carry from the vector before it), so
-// this port reproduces each of its x86-64 lane structures and picks the one
-// frizbee would pick on the same CPU. ASCII needles only.
+// this port reproduces each of its x86-64 and aarch64 lane structures and picks the
+// one frizbee would pick on the same CPU. ASCII needles only.
 
-/// Which of frizbee's x86-64 backends to reproduce. The second word of each name is the
-/// number of u8 lanes (scores that fit a byte), then u16 lanes (longer needles).
+/// Which of frizbee's backends to reproduce, by its number of u8 lanes (scores that fit
+/// a byte) and of u16 lanes (longer needles).
 @derive(Copy, Eq)
 pub enum Lanes {
     /// AVX-512 with VBMI: 64 u8 lanes, 32 u16 lanes.
@@ -17,12 +17,17 @@ pub enum Lanes {
     Avx512NoVbmi
     /// AVX2: 32 u8 lanes, 16 u16 lanes.
     Avx2
+    /// NEON (every aarch64 CPU, Apple Silicon included): 16 u8 lanes, 8 u16 lanes, and a
+    /// 16-byte prefilter for typos.
+    Neon
 }
 
-/// The lane structure frizbee selects on this CPU. frizbee tests for VBMI; std.cpu has a probe
-/// for VBMI2, which every x86-64 core with VBMI also has except Cannon Lake (Core i3-8121U).
-/// The probes answer `false` under the test VM and in `BLOOD_CPU=generic` builds.
+/// The lane structure frizbee selects on this CPU. On aarch64 it has one backend, NEON. On
+/// x86-64 frizbee tests for VBMI; std.cpu has a probe for VBMI2, which every x86-64 core with
+/// VBMI also has except Cannon Lake (Core i3-8121U). The probes answer `false` under the test VM
+/// and in `BLOOD_CPU=generic` builds.
 pub fn Lanes.detect() -> Lanes {
+    if std.os.host_cpu() is .Aarch64 { return .Neon }
     if std.cpu.has_avx512_vbmi2() { return .Avx512 }
     if std.cpu.has_avx512_v4() { return .Avx512NoVbmi }
     .Avx2
@@ -33,6 +38,7 @@ pub fn Lanes.parse(name: str) -> Option<Lanes> {
     if name == "avx512" { return .Some(.Avx512) }
     if name == "avx512-novbmi" { return .Some(.Avx512NoVbmi) }
     if name == "avx2" { return .Some(.Avx2) }
+    if name == "neon" { return .Some(.Neon) }
     .None
 }
 
@@ -41,6 +47,7 @@ pub fn Lanes.name(l: Lanes) -> str {
         .Avx512 => "avx512",
         .Avx512NoVbmi => "avx512-novbmi",
         .Avx2 => "avx2",
+        .Neon => "neon",
     }
 }
 
@@ -50,16 +57,18 @@ priv fn Lanes.score_lanes(l: Lanes, use_u8: bool) -> u64 {
         .Avx512 => if use_u8 { 64 } else { 32 },
         .Avx512NoVbmi => 32,
         .Avx2 => if use_u8 { 32 } else { 16 },
+        .Neon => if use_u8 { 16 } else { 8 },
     }
 }
 
-/// Bytes the prefilter reads at a time. frizbee pairs the 64-byte prefilter with an AVX-512
-/// scoring kernel only.
+/// Bytes the prefilter reads at a time with one or two typos. frizbee pairs the 64-byte
+/// prefilter with an AVX-512 scoring kernel only.
 fn Lanes.prefilter_lanes(l: Lanes, use_u8: bool) -> u64 {
     match l {
         .Avx512 => 64,
         .Avx512NoVbmi => if use_u8 { 32 } else { 64 },
         .Avx2 => 32,
+        .Neon => 16,
     }
 }
 
@@ -108,7 +117,7 @@ pub struct Matcher {
     priv min_haystack_len: u64
     priv use_u8: bool
     priv lanes: u64
-    priv wide_prefilter: bool
+    priv prefilter_width: u64
     priv prev_scores8: Vec<u8>
     priv prev_masks8: Vec<u8>
     priv prev_scores16: Vec<u16>
@@ -205,7 +214,7 @@ pub fn Matcher.new(needle: [u8], max_typos: u64, scoring: Scoring, lanes: Lanes)
         min_haystack_len: std.u64.saturating_sub(n, max_typos),
         use_u8,
         lanes: lanes.score_lanes(use_u8),
-        wide_prefilter: lanes.prefilter_lanes(use_u8) == 64,
+        prefilter_width: lanes.prefilter_lanes(use_u8),
         prev_scores8: Vec.filled((n + 1) * MAX_LANES, 0),
         prev_masks8: Vec.filled((n + 1) * MAX_LANES, 0),
         prev_scores16: Vec.filled((n + 1) * MAX_LANES, 0),
@@ -268,9 +277,11 @@ priv fn find_end_pos_with_typos(m: Matcher, hay: [u8], base: u64, len: u64, max_
     len
 }
 
-/// One 32- or 64-byte haystack chunk as vectors that fit an AVX2 register.
+/// One 16-, 32- or 64-byte haystack chunk as vectors that fit a NEON or an AVX2 register. A
+/// 16-byte chunk is in `short`, the wider ones are in `lo` and `hi`.
 @inline(always)
-priv fn occ_halves(lo: simd<u8, 32>, hi: simd<u8, 32>, width: u64, key: u8, bit: u8) -> u64 {
+priv fn occ_halves(short: simd<u8, 16>, lo: simd<u8, 32>, hi: simd<u8, 32>, width: u64, key: u8, bit: u8) -> u64 {
+    if width == 16 { return ((short | std.simd.u8x16.splat(bit)) == std.simd.u8x16.splat(key)).bitmask().to_u64() }
     let k = std.simd.u8x32.splat(key)
     let b = std.simd.u8x32.splat(bit)
     let low = ((lo | b) == k).bitmask().to_u64()
@@ -293,12 +304,13 @@ priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64, width: u64
     let found = false
     let start: u64 = 0
     while start < len && !found {
+        let short = std.simd.u8x16.load_slice(hay, base + start)
         let lo = std.simd.u8x32.load_slice(hay, base + start)
-        let hi = if width == 32 { lo } else { std.simd.u8x32.load_slice(hay, base + start + 32) }
+        let hi = if width == 64 { std.simd.u8x32.load_slice(hay, base + start + 32) } else { lo }
         let cm = first_n(std.num.min(len - start, width))
-        let m1 = occ_halves(lo, hi, width, m.key[i1], m.bit[i1])
-        let m2 = occ_halves(lo, hi, width, m.key[i2], m.bit[i2])
-        let m3 = occ_halves(lo, hi, width, m.key[i3], m.bit[i3])
+        let m1 = occ_halves(short, lo, hi, width, m.key[i1], m.bit[i1])
+        let m2 = occ_halves(short, lo, hi, width, m.key[i2], m.bit[i2])
+        let m3 = occ_halves(short, lo, hi, width, m.key[i3], m.bit[i3])
         let c1 = cm
         let c2 = cm
         let c3 = cm
@@ -312,7 +324,7 @@ priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64, width: u64
                 }
                 i2 = cand2
                 c2 = c1
-                m2 = occ_halves(lo, hi, width, m.key[i2], m.bit[i2])
+                m2 = occ_halves(short, lo, hi, width, m.key[i2], m.bit[i2])
             } else if cand2 == i2 && c1 > c2 {
                 c2 = c1
             }
@@ -324,7 +336,7 @@ priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64, width: u64
                 }
                 i3 = cand3
                 c3 = c2
-                m3 = occ_halves(lo, hi, width, m.key[i3], m.bit[i3])
+                m3 = occ_halves(short, lo, hi, width, m.key[i3], m.bit[i3])
             } else if cand3 == i3 && c2 > c3 {
                 c3 = c2
             }
@@ -333,7 +345,7 @@ priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64, width: u64
                 msp = std.num.min(msp, start + h1.trailing_zeros())
                 i1 += 1
                 c1 = clear_through_lowest(c1, h1)
-                m1 = occ_halves(lo, hi, width, m.key[i1], m.bit[i1])
+                m1 = occ_halves(short, lo, hi, width, m.key[i1], m.bit[i1])
                 advanced = true
             }
             let h2 = m2 & c2
@@ -345,7 +357,7 @@ priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64, width: u64
                     break
                 }
                 c2 = clear_through_lowest(c2, h2)
-                m2 = occ_halves(lo, hi, width, m.key[i2], m.bit[i2])
+                m2 = occ_halves(short, lo, hi, width, m.key[i2], m.bit[i2])
                 advanced = true
             }
             let h3 = m3 & c3
@@ -357,7 +369,7 @@ priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64, width: u64
                     break
                 }
                 c3 = clear_through_lowest(c3, h3)
-                m3 = occ_halves(lo, hi, width, m.key[i3], m.bit[i3])
+                m3 = occ_halves(short, lo, hi, width, m.key[i3], m.bit[i3])
                 advanced = true
             }
             if !advanced { break }
@@ -368,6 +380,10 @@ priv fn prefilter_2_typos(m: Matcher, hay: [u8], base: u64, len: u64, width: u64
         return Window { ok: true, start: msp, end: find_end_pos_with_typos(m, hay, base, len, 2) }
     }
     Window { ok: false, start: if msp == std.u64.MAX { 0 } else { msp }, end: len }
+}
+
+priv fn prefilter_2_typos_16(m: Matcher, hay: [u8], base: u64, len: u64) -> Window {
+    prefilter_2_typos(m, hay, base, len, 16)
 }
 
 priv fn prefilter_2_typos_32(m: Matcher, hay: [u8], base: u64, len: u64) -> Window {
@@ -1241,6 +1257,227 @@ priv fn sw_u16x16(mut m: Matcher, hay: [u8], base: u64, len: u64, include_prefix
 }
 
 // ---------------------------------------------------------------------------
+// Smith-Waterman, 16 u8 lanes (frizbee's NEON u8 backend)
+// ---------------------------------------------------------------------------
+
+/// Raises each lane to its best source `16 - k` lanes below, less the gap penalty.
+@inline(always)
+priv fn gap_step16(row: simd<u8, 16>, adj: simd<u8, 16>, mm: simd<u8, 16>, amm: simd<u8, 16>, gop: simd<u8, 16>, g: simd<u8, 16>, k: u32) -> simd<u8, 16> {
+    let pen = g.sat_add(gop & std.simd.u8x16.alignr(amm, mm, k))
+    std.simd.u8x16.max(row, std.simd.u8x16.alignr(adj, row, k).sat_sub(pen))
+}
+
+@inline(always)
+priv fn hmax16(v: simd<u8, 16>) -> u8 {
+    let a = std.simd.u8x16.max(v, std.simd.u8x16.alignr(v, v, 8))
+    let b = std.simd.u8x16.max(a, std.simd.u8x16.alignr(a, a, 4))
+    let c = std.simd.u8x16.max(b, std.simd.u8x16.alignr(b, b, 2))
+    let d = std.simd.u8x16.max(c, std.simd.u8x16.alignr(c, c, 1))
+    d.lane(0)
+}
+
+priv fn sw_u8x16(mut m: Matcher, hay: [u8], base: u64, len: u64, include_prefix: bool) -> u16 {
+    let n = m.needle.len()
+    let s = m.scoring
+    let zero = std.simd.u8x16.splat(0)
+    let ff = std.simd.u8x16.splat(255)
+    let iota = std.simd.u8x16.from_array(IOTA16)
+    let gex = std.simd.u8x16.splat(s.gap_extend_penalty.to_u8())
+    let gex2 = gex.sat_add(gex)
+    let gex4 = gex2.sat_add(gex2)
+    let gex8 = gex4.sat_add(gex4)
+    let gop = std.simd.u8x16.splat(ssub(s.gap_open_penalty, s.gap_extend_penalty).to_u8())
+    let match_score = std.simd.u8x16.splat((s.match_score + s.mismatch_penalty).to_u8())
+    let mismatch = std.simd.u8x16.splat(s.mismatch_penalty.to_u8())
+    let case_bonus = std.simd.u8x16.splat(s.matching_case_bonus.to_u8())
+    let cap_bonus = std.simd.u8x16.splat(s.capitalization_bonus.to_u8())
+    let delim_bonus = std.simd.u8x16.splat(s.delimiter_bonus.to_u8())
+    let prefix = if include_prefix { std.simd.u8x16.select(iota == 0, std.simd.u8x16.splat(s.prefix_bonus.to_u8()), zero) } else { zero }
+    let prev_lower_b = zero
+    let prev_delim_b = zero
+    let max_score: u8 = 0
+    let end_col: u64 = 0
+    let chunks = (len + 15) / 16
+    for col in 0..chunks {
+        let cbase = col * 16
+        let rem = len - cbase
+        let raw = std.simd.u8x16.load_slice(hay, base + cbase)
+        let chunk = if rem >= 16 { raw } else { std.simd.u8x16.select(iota < rem.to_u8(), raw, zero) }
+        let is_up = std.simd.u8x16.in_range(chunk, 'A', 'Z')
+        let is_lo = std.simd.u8x16.in_range(chunk, 'a', 'z')
+        let is_dg = std.simd.u8x16.in_range(chunk, '0', '9')
+        let lower_b = std.simd.u8x16.select(is_lo, ff, zero)
+        let cap_b = std.simd.u8x16.select(is_up, ff, zero) & std.simd.u8x16.alignr(prev_lower_b, lower_b, 15)
+        let delim_b = std.simd.u8x16.select(is_up | is_lo | is_dg | (chunk > 127), zero, ff)
+        let delim_mask_b = std.simd.u8x16.alignr(prev_delim_b, delim_b, 15) & ~delim_b
+        let bonuses = (delim_mask_b & delim_bonus).sat_add(cap_b & cap_bonus).sat_add(prefix).sat_add(match_score)
+        prev_lower_b = lower_b
+        prev_delim_b = delim_b
+        let keep = col + 1 < chunks
+        let up_gap = zero
+        let prev_row = zero
+        let old_above = zero
+        let row = zero
+        for r in 1..(n + 1) {
+            let off = r * 16
+            let adj = if col == 0 { zero } else { std.simd.u8x16.load_slice(m.prev_scores8, off) }
+            let amm = if col == 0 { zero } else { std.simd.u8x16.load_slice(m.prev_masks8, off) }
+            let ex = chunk == std.simd.u8x16.splat(m.needle[r - 1])
+            let mmb = std.simd.u8x16.select(ex | (chunk == std.simd.u8x16.splat(m.flip[r - 1])), ff, zero)
+            let exb = std.simd.u8x16.select(ex, ff, zero)
+            let diag = std.simd.u8x16.alignr(old_above, prev_row, 15)
+            diag = diag.sat_add(mmb & bonuses).sat_sub(mismatch).sat_add(exb & case_bonus)
+            let up = prev_row.sat_sub(gex).sat_sub(up_gap & gop)
+            row = std.simd.u8x16.max(diag, up)
+            row = gap_step16(row, adj, mmb, amm, gop, gex, 15)
+            row = gap_step16(row, adj, mmb, amm, gop, gex2, 14)
+            row = gap_step16(row, adj, mmb, amm, gop, gex4, 12)
+            row = gap_step16(row, adj, mmb, amm, gop, gex8, 8)
+            if keep {
+                std.simd.u8x16.store_slice(row, mut m.prev_scores8, off)
+                std.simd.u8x16.store_slice(mmb, mut m.prev_masks8, off)
+            }
+            old_above = adj
+            prev_row = row
+            up_gap = mmb
+        }
+        let cmax = hmax16(row)
+        if cmax > max_score {
+            max_score = cmax
+            end_col = cbase + (row == std.simd.u8x16.splat(cmax)).bitmask().to_u64().trailing_zeros()
+        }
+        prefix = zero
+    }
+    m.end_col = end_col
+    max_score.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Smith-Waterman, 8 u16 lanes (frizbee's NEON u16 backend), in the same signed arithmetic as
+// the other u16 kernels. Byte masks and penalties are worked out on 16 lanes, of which the
+// first 8 are this chunk's; the carry from the chunk before sits in the top 8.
+// ---------------------------------------------------------------------------
+
+/// Widens the first 8 byte lanes of `v`: the byte at `idx[i]` becomes byte `i` of the result,
+/// an index of 16 or more a zero byte.
+@inline(always)
+priv fn bytes_to_w8(v: simd<u8, 16>, idx: simd<u8, 16>, mut sc: [u8; 64]) -> simd<i16, 8> {
+    std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v, idx), mut sc, 0)
+    std.simd.i16x8.load(sc, 0)
+}
+
+/// `cur` shifted up by `8 - k / 2` lanes, the vacated low lanes filled from the top of `prev`.
+@inline(always)
+priv fn shift_w8(prev: simd<i16, 8>, cur: simd<i16, 8>, k: u32, mut sc: [u8; 64]) -> simd<i16, 8> {
+    std.simd.i16x8.store(prev, mut sc, 0)
+    std.simd.i16x8.store(cur, mut sc, 16)
+    let v = std.simd.u8x16.alignr(std.simd.u8x16.load_slice(sc, 0), std.simd.u8x16.load_slice(sc, 16), k)
+    std.simd.u8x16.store_slice(v, mut sc, 0)
+    std.simd.i16x8.load(sc, 0)
+}
+
+@inline(always)
+priv fn hmax_w8(v: simd<i16, 8>, mut sc: [u8; 64]) -> i16 {
+    let a = std.simd.i16x8.max(v, shift_w8(v, v, 8, mut sc))
+    let b = std.simd.i16x8.max(a, shift_w8(a, a, 12, mut sc))
+    let c = std.simd.i16x8.max(b, shift_w8(b, b, 14, mut sc))
+    c.lane(0)
+}
+
+const WIDEN_ZERO: [u8; 16] = [0, 255, 1, 255, 2, 255, 3, 255, 4, 255, 5, 255, 6, 255, 7, 255]
+const WIDEN_COPY: [u8; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7]
+
+priv fn sw_u16x8(mut m: Matcher, hay: [u8], base: u64, len: u64, include_prefix: bool) -> u16 {
+    let n = m.needle.len()
+    let s = m.scoring
+    let sc: [u8; 64] = [0; 64]
+    let zero = std.simd.u8x16.splat(0)
+    let ff = std.simd.u8x16.splat(255)
+    let zw = std.simd.i16x8.splat(0)
+    let iota = std.simd.u8x16.from_array(IOTA16)
+    let widen = std.simd.u8x16.from_array(WIDEN_ZERO)
+    let copy = std.simd.u8x16.from_array(WIDEN_COPY)
+    let ge = s.gap_extend_penalty.to_u8()
+    let go = ssub(s.gap_open_penalty, s.gap_extend_penalty).to_u8()
+    let gex = std.simd.u8x16.splat(ge)
+    let gex2 = std.simd.u8x16.splat(ge * 2)
+    let gex4 = std.simd.u8x16.splat(ge * 4)
+    let gop = std.simd.u8x16.splat(go)
+    let up_plain = std.simd.i16x8.splat(ge.to_i16())
+    let up_open = std.simd.i16x8.splat(ge.to_i16() + go.to_i16())
+    let miss = std.simd.i16x8.splat(0 - s.mismatch_penalty.to_i16())
+    let case_w = std.simd.i16x8.splat(s.matching_case_bonus.to_i16())
+    let match_score = std.simd.u8x16.splat((s.match_score + s.mismatch_penalty).to_u8())
+    let cap_bonus = std.simd.u8x16.splat(s.capitalization_bonus.to_u8())
+    let delim_bonus = std.simd.u8x16.splat(s.delimiter_bonus.to_u8())
+    let prefix = if include_prefix { std.simd.u8x16.select(iota == 0, std.simd.u8x16.splat(s.prefix_bonus.to_u8()), zero) } else { zero }
+    let prev_lower_b = zero
+    let prev_delim_b = zero
+    let max_score: u16 = 0
+    let end_col: u64 = 0
+    let chunks = (len + 7) / 8
+    for col in 0..chunks {
+        let cbase = col * 8
+        let rem = len - cbase
+        let raw = std.simd.u8x16.load_slice(hay, base + cbase)
+        let chunk = std.simd.u8x16.select(iota < std.num.min(rem, 8).to_u8(), raw, zero)
+        let is_up = std.simd.u8x16.in_range(chunk, 'A', 'Z')
+        let is_lo = std.simd.u8x16.in_range(chunk, 'a', 'z')
+        let is_dg = std.simd.u8x16.in_range(chunk, '0', '9')
+        let lower_b = std.simd.u8x16.select(is_lo, ff, zero)
+        let cap_b = std.simd.u8x16.select(is_up, ff, zero) & std.simd.u8x16.alignr(prev_lower_b, lower_b, 15)
+        let delim_b = std.simd.u8x16.select(is_up | is_lo | is_dg | (chunk > 127), zero, ff)
+        let delim_mask_b = std.simd.u8x16.alignr(prev_delim_b, delim_b, 15) & ~delim_b
+        // lane 7 moves to lane 15, where the next chunk's shift by one looks for it
+        prev_lower_b = std.simd.u8x16.alignr(zero, lower_b, 8)
+        prev_delim_b = std.simd.u8x16.alignr(zero, delim_b, 8)
+        let gain = std.simd.i16x8.wrapping_add(bytes_to_w8((delim_mask_b & delim_bonus) + (cap_b & cap_bonus) + prefix + match_score, widen, mut sc), miss)
+        let gain_case = std.simd.i16x8.wrapping_add(gain, case_w)
+        let keep = col + 1 < chunks
+        let first = col == 0
+        let up_mm = std.simd.i16x8.splat(0)
+        let prev_row = zw
+        let old_above = zw
+        let row = zw
+        for r in 1..(n + 1) {
+            let off = r * 8
+            let adj = if first { zw } else { std.simd.i16x8.load_slice(m.prev_w, off) }
+            // the chunk before stored its mask shifted to the top 8 lanes
+            let amm = if first { zero } else { std.simd.u8x16.load_slice(m.prev_mm, r * 16) }
+            let ex = chunk == std.simd.u8x16.splat(m.needle[r - 1])
+            let mmb = std.simd.u8x16.select(ex | (chunk == std.simd.u8x16.splat(m.flip[r - 1])), ff, zero)
+            let mm_w = bytes_to_w8(mmb, copy, mut sc)
+            let ex_w = bytes_to_w8(std.simd.u8x16.select(ex, ff, zero), copy, mut sc)
+            let step = std.simd.i16x8.select(mm_w != zw, std.simd.i16x8.select(ex_w != zw, gain_case, gain), miss)
+            let diag = std.simd.i16x8.wrapping_add(shift_w8(old_above, prev_row, 14, mut sc), step)
+            let up = std.simd.i16x8.wrapping_sub(prev_row, std.simd.i16x8.select(up_mm != zw, up_open, up_plain))
+            row = std.simd.i16x8.max(std.simd.i16x8.max(diag, up), zw)
+            let p1 = bytes_to_w8(gex + (gop & std.simd.u8x16.alignr(amm, mmb, 15)), widen, mut sc)
+            row = std.simd.i16x8.max(row, std.simd.i16x8.wrapping_sub(shift_w8(adj, row, 14, mut sc), p1))
+            let p2 = bytes_to_w8(gex2 + (gop & std.simd.u8x16.alignr(amm, mmb, 14)), widen, mut sc)
+            row = std.simd.i16x8.max(row, std.simd.i16x8.wrapping_sub(shift_w8(adj, row, 12, mut sc), p2))
+            let p3 = bytes_to_w8(gex4 + (gop & std.simd.u8x16.alignr(amm, mmb, 12)), widen, mut sc)
+            row = std.simd.i16x8.max(row, std.simd.i16x8.wrapping_sub(shift_w8(adj, row, 8, mut sc), p3))
+            if keep {
+                std.simd.i16x8.store_slice(row, mut m.prev_w, off)
+                std.simd.u8x16.store_slice(std.simd.u8x16.alignr(zero, mmb, 8), mut m.prev_mm, r * 16)
+            }
+            old_above = adj
+            prev_row = row
+            up_mm = mm_w
+        }
+        let cmax = hmax_w8(row, mut sc)
+        if cmax.to_u16() > max_score {
+            max_score = cmax.to_u16()
+            end_col = cbase + (row == std.simd.i16x8.splat(cmax)).bitmask().to_u64().trailing_zeros()
+        }
+        prefix = zero
+    }
+    m.end_col = end_col
+    max_score
+}
+
+// ---------------------------------------------------------------------------
 // Greedy fallback for haystacks longer than MAX_HAYSTACK_LEN
 // ---------------------------------------------------------------------------
 
@@ -1306,10 +1543,12 @@ priv fn match_greedy(needle: [u8], flip: [u8], s: Scoring, hay: [u8], base: u64,
 priv fn Matcher.prefilter(mut m: Matcher, hay: [u8], base: u64, len: u64) -> Window {
     if m.max_typos != 2 {
         prefilter_many_typos(mut m, hay, base, len)
-    } else if m.wide_prefilter {
+    } else if m.prefilter_width == 64 {
         prefilter_2_typos_64(m, hay, base, len)
-    } else {
+    } else if m.prefilter_width == 32 {
         prefilter_2_typos_32(m, hay, base, len)
+    } else {
+        prefilter_2_typos_16(m, hay, base, len)
     }
 }
 
@@ -1337,9 +1576,9 @@ pub fn Matcher.match_one(mut m: Matcher, mut x: SwScratch, hay: [u8], base: u64,
         score = sw_scalar(m.needle, m.flip, m.scoring, hay, base + sp, tlen, sp == 0, m.lanes, if m.use_u8 { 255 } else { 65535 }, mut m.prev_scores16, mut m.prev_masks16, mut x, mut end_col)
     } else {
         score = if m.use_u8 {
-            if m.lanes == 64 { sw_u8x64(mut m, hay, base + sp, tlen, sp == 0) } else { sw_u8x32(mut m, hay, base + sp, tlen, sp == 0) }
+            if m.lanes == 64 { sw_u8x64(mut m, hay, base + sp, tlen, sp == 0) } else if m.lanes == 32 { sw_u8x32(mut m, hay, base + sp, tlen, sp == 0) } else { sw_u8x16(mut m, hay, base + sp, tlen, sp == 0) }
         } else {
-            if m.lanes == 32 { sw_u16_mixed(mut m, hay, base + sp, tlen, sp == 0) } else { sw_u16x16(mut m, hay, base + sp, tlen, sp == 0) }
+            if m.lanes == 32 { sw_u16_mixed(mut m, hay, base + sp, tlen, sp == 0) } else if m.lanes == 16 { sw_u16x16(mut m, hay, base + sp, tlen, sp == 0) } else { sw_u16x8(mut m, hay, base + sp, tlen, sp == 0) }
         }
         end_col = m.end_col
     }

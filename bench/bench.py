@@ -9,10 +9,14 @@ the programs (fff bfff, bfff fff, ...), each round is a new pair of processes, a
 time is the median of all rounds. For N threads both programs get N cores (taskset) and N
 workers (RAYON_NUM_THREADS, BLOOD_THREADS): fff's grep ignores its thread option.
 
+macOS cannot hold a process to cores, and there fff sizes its thread pools from the machine whatever it
+is told. So nothing is pinned, bfff is given as many threads as fff runs on, and THREADS only picks the
+rows of the file searches. The output says so.
+
 Before timing, every query's complete output is compared between the two programs. Runs with content
 indexes are only timed: bench/verify.sh compares bfff's output with an index to fff's without one.
 
-Environment: ROUNDS (10), ITERS (15), THREADS ("1 4"), CPUS (cores in the order to use them),
+Environment: ROUNDS (10), ITERS (15), THREADS ("1 4"), CPUS (Linux: cores in the order to use them),
 MATCHES (1: also time grep with all matches), BENCH_JSON (where the raw data goes).
 """
 import hashlib, json, math, os, platform, re, shutil, statistics as st, subprocess, sys, tempfile, time
@@ -23,7 +27,33 @@ BFFF = os.environ.get("BFFF", os.path.join(HERE, "../bfff-bin"))
 ROUNDS = int(os.environ.get("ROUNDS", "10"))
 ITERS = os.environ.get("ITERS", "15")
 THREADS = [int(t) for t in os.environ.get("THREADS", "1 4").split()]
-CPUS = os.environ.get("CPUS", ",".join(map(str, sorted(os.sched_getaffinity(0))))).split(",")
+MAC = sys.platform == "darwin"  # no way to pin a process to cores there: only the worker count is set
+CPUS = os.environ.get("CPUS", ",".join(map(str, range(os.cpu_count()) if MAC else sorted(os.sched_getaffinity(0))))).split(",")
+
+def pinned(threads): return [] if MAC else ["taskset", "-c", ",".join(CPUS[:threads])]
+
+def sysctl(name): return subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip()
+
+def fff_search_pool():
+    """As non_efficiency_core_count in fff-core/src/parallelism.rs, at the ported revision."""
+    names = [sysctl(f"hw.perflevel{i}.name").lower() for i in range(int(sysctl("hw.nperflevels") or 0))]
+    if set(names) <= {"super", "performance", "standard", "efficiency"}:
+        count = sum(int(sysctl(f"hw.perflevel{i}.physicalcpu")) for i, name in enumerate(names) if name != "efficiency")
+        if count: return count
+    return int(sysctl("hw.perflevel0.physicalcpu") or 0) or os.cpu_count()
+
+# The thread counts of the rows. Linux: N threads on N cores. macOS: only counts that fff runs on. Its search
+# pool has one thread per core that is not an efficiency core, and grep always uses all of it. It indexes on
+# half of all cores (background_thread_count in parallelism.rs), or on the search pool with --all-cores.
+if MAC:
+    SEARCH_POOL, INDEX_POOL = fff_search_pool(), max(os.cpu_count() // 2, 2)
+    FUZZY_THREADS = [t for t in THREADS if t <= SEARCH_POOL] or [SEARCH_POOL]
+    GREP_THREADS, INDEX_THREADS, ALL_CORES_THREADS = [SEARCH_POOL], [INDEX_POOL], [SEARCH_POOL]
+else:
+    SEARCH_POOL = INDEX_POOL = None
+    FUZZY_THREADS = GREP_THREADS = INDEX_THREADS = THREADS
+    ALL_CORES_THREADS = [t for t in THREADS if t > 1]
+def threads_for(w): return GREP_THREADS if w[2] == "grep" else FUZZY_THREADS
 ABSENT = "FFF_BENCH_absent_f891c75d"
 
 # fff's own bench cases (fuzzy_search_bench.rs) plus a typo, a mixed-case and a long path query
@@ -42,9 +72,10 @@ WORKLOADS = [  # key, title, kind, queries by corpus, extra arguments
 ]
 if os.environ.get("MATCHES") == "0": WORKLOADS.pop()
 
-def run(tool, args, threads, text=True, ok=(0,)):
-    env = dict(os.environ, RAYON_NUM_THREADS=str(threads), BLOOD_THREADS=str(threads))
-    p = subprocess.run(["taskset", "-c", ",".join(CPUS[:threads]), tool] + args, capture_output=True, text=text, env=env)
+def run(tool, args, threads, text=True, ok=(0,), index=None):
+    """index: the size of bfff's pool where it is not the number of threads that search (macOS)."""
+    env = dict(os.environ, RAYON_NUM_THREADS=str(threads), BLOOD_THREADS=str(index or threads))
+    p = subprocess.run(pinned(threads) + [tool] + args, capture_output=True, text=text, env=env)
     if p.returncode not in ok: sys.exit(f"failed: {tool} {' '.join(args)}\n{p.stderr}")
     return p
 
@@ -92,13 +123,20 @@ def index_build(directory, threads, fff_args=[]):
 def one_shot(directory, threads, args):
     """A whole process: start, index, search once, print."""
     def one(tool):
-        t0 = time.perf_counter(); run(tool, args(tool), threads, ok=(0, 1)); return [(time.perf_counter() - t0) * 1e3]
-    return dict(summary(*alternate(max(ROUNDS, 11), one)), threads=threads)
+        t0 = time.perf_counter(); run(tool, args(tool), threads, ok=(0, 1), index=INDEX_POOL); return [(time.perf_counter() - t0) * 1e3]
+    r = dict(summary(*alternate(max(ROUNDS, 11), one)), threads=threads)
+    if MAC: r["index_threads"] = INDEX_POOL
+    return r
 
-def peak_mb(tool, args, threads):
+def peak_mb(tool, args, threads, index=None):
     """VmHWM, read until the process ends. (ru_maxrss would include this script's own memory.)"""
-    env = dict(os.environ, RAYON_NUM_THREADS=str(threads), BLOOD_THREADS=str(threads))
+    env = dict(os.environ, RAYON_NUM_THREADS=str(threads), BLOOD_THREADS=str(index or threads))
     p = subprocess.Popen([tool] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    if MAC:  # there is no /proc. Here ru_maxrss is the child's own, in bytes: what time -l would print
+        _, status, used = os.wait4(p.pid, 0)
+        if status: sys.exit(f"failed: {tool} {' '.join(args)}")
+        p.returncode = 0  # already waited for
+        return used.ru_maxrss / 2**20
     peak = 0
     while p.poll() is None:
         with open(f"/proc/{p.pid}/status") as f: found = re.search(r"VmHWM:\s+(\d+)", f.read())
@@ -121,13 +159,16 @@ def product_mode(corpus, directory, threads):
     words = [ABSENT, word, word[:3] + word[4] + word[3] + word[5:], "TODO", "Controller"]
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f: f.write("\n".join(words) + "\n")
     more = lambda t: ["--product"] if t == FFF else ["--content-index"]
+    index = INDEX_POOL or threads  # fff builds its content index on its indexing pool
     r = summary(*alternate(ROUNDS, lambda t: times(t, "grep", directory, f.name, threads, more(t))))
-    one = lambda t: [index_ms(t, directory, threads, more(t))]
+    one = lambda t: [index_ms(t, directory, index, more(t))]
     r.update(queries=words, threads=threads, index=summary(*alternate(max(ROUNDS, 5), one)))
-    r["peak_mb"] = {n: st.median(peak_mb(t, ["grep", directory, "--queries", f.name, "--threads", str(threads)] + more(t), threads) for _ in range(5)) for n, t in (("fff", FFF), ("bfff", BFFF))}
+    if MAC: r["index_threads"] = index
+    r["peak_mb"] = {n: st.median(peak_mb(t, ["grep", directory, "--queries", f.name, "--threads", str(threads)] + more(t), threads, index) for _ in range(5)) for n, t in (("fff", FFF), ("bfff", BFFF))}
     # and a whole command that finds the index an earlier one saved, against the same without an index
     def command(extra):
-        t0 = time.perf_counter(); run(BFFF, ["grep", directory, ABSENT] + extra, threads, ok=(0, 1)); return (time.perf_counter() - t0) * 1e3
+        if MAC: extra = ["--threads", str(threads)] + extra
+        t0 = time.perf_counter(); run(BFFF, ["grep", directory, ABSENT] + extra, threads, ok=(0, 1), index=index); return (time.perf_counter() - t0) * 1e3
     with tempfile.TemporaryDirectory() as cache:
         os.environ["XDG_CACHE_HOME"] = cache
         r["first_command"] = command(["--indexed"])
@@ -139,45 +180,59 @@ def product_mode(corpus, directory, threads):
     return r
 
 def ms(x): return f"{x:.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f}" if x >= 0.1 else f"{x:.3f}"
-def row(name, r): return f"| {name} | {r['threads']} | {ms(r['fff'])} | {ms(r['bfff'])} | **{r['ratio']:.2f}x** | {r['lo']:.2f} – {r['hi']:.2f} |"
+def shown(r): return f"{r['index_threads']}+{r['threads']}" if "index_threads" in r else r["threads"]
+def row(name, r): return f"| {name} | {shown(r)} | {ms(r['fff'])} | {ms(r['bfff'])} | **{r['ratio']:.2f}x** | {r['lo']:.2f} – {r['hi']:.2f} |"
 
-cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine())
+if MAC: cpu = first_line("sysctl", "-n", "machdep.cpu.brand_string")
+else: cpu = next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.machine())
+system = f"macOS {platform.mac_ver()[0]}" if MAC else f"Linux {platform.release()}"
 data = {"cpu": cpu, "cpus": os.cpu_count(), "kernel": platform.release(), "lanes": first_line(BFFF, "lanes"),
         "blood": first_line("blood", "--version"), "rustc": first_line("rustc", "-V"), "rounds": ROUNDS, "iters": int(ITERS), "corpora": {},
         "allocator": "mimalloc" if b"mimalloc" in open(FFF, "rb").read() else "the system allocator"}
-print(f"{cpu}, {os.cpu_count()} CPUs, Linux {data['kernel']}, SIMD layout {data['lanes']}. {data['blood']}, {data['rustc']}, fff with {data['allocator']}. "
+print(f"{cpu}, {os.cpu_count()} CPUs, {system}, SIMD layout {data['lanes']}. {data['blood']}, {data['rustc']}, fff with {data['allocator']}. "
       f"{ROUNDS} rounds of {ITERS} timed calls.\n\nTimes are milliseconds, summed over the queries of a workload. "
       "\"Speed\" is fff's time divided by bfff's; above 1x, bfff is faster. The last column holds the middle half of the rounds.\n")
+if MAC:
+    data.update(cores_pinned=False, fff_threads={"search": SEARCH_POOL, "index": INDEX_POOL})
+    above = " ".join(str(t) for t in THREADS if t > SEARCH_POOL)
+    print(f"Cores were not pinned: macOS cannot hold a process to cores, so the system puts each thread on a performance or an efficiency core, "
+          f"and the threads column counts threads, not cores. fff sizes its two pools from the machine whatever it is told: here {SEARCH_POOL} threads "
+          f"to search (one per core that is not an efficiency core) and {INDEX_POOL} to index (half of all {os.cpu_count()} cores). bfff is given the same "
+          f"counts rather than left to pick its own. \"{INDEX_POOL}+{SEARCH_POOL}\" is {INDEX_POOL} threads to index, then {SEARCH_POOL} to search. "
+          f"fff's grep uses its whole search pool even with --threads 1, so no grep row has fewer. bfff asks for user-initiated priority on every thread "
+          f"it starts; fff only on its pool threads, and its index walker starts threads of its own."
+          + (f" No rows for THREADS {above}: above fff's search pool." if above else "") + "\n")
 for spec in sys.argv[1:]:
     corpus, directory = spec.split("=", 1)
     d = data["corpora"][corpus] = {}
     head = "| | threads | fff | bfff | speed | middle half |\n|---|---:|---:|---:|---:|---|"
     print(f"## {corpus}\n\n{head}")
-    d["index"] = [index_build(directory, t) for t in THREADS]
+    d["index"] = [index_build(directory, t) for t in INDEX_THREADS]
     for r in d["index"]: print(row("Index build", r))
-    d["index_all_cores"] = [index_build(directory, t, ["--all-cores"]) for t in THREADS if t > 1]
-    for r in d["index_all_cores"]: print(row("Index build, fff told to use every core", r))
+    d["index_all_cores"] = [index_build(directory, t, ["--all-cores"]) for t in ALL_CORES_THREADS]
+    for r in d["index_all_cores"]: print(row("Index build, fff --all-cores: on its search pool" if MAC else "Index build, fff told to use every core", r))
     for w in WORKLOADS:
-        d[w[0]] = [workload(corpus, directory, t, w) for t in THREADS]
+        d[w[0]] = [workload(corpus, directory, t, w) for t in threads_for(w)]
         for r in d[w[0]]: print(row(w[1], r), flush=True)
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f: f.write("controller\n")
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as g: g.write(ABSENT + "\n")
-    d["find_process"] = [one_shot(directory, t, lambda tool: ["fuzzy", directory, "--queries", f.name, "--threads", str(t)]) for t in THREADS]
+    d["find_process"] = [one_shot(directory, t, lambda tool: ["fuzzy", directory, "--queries", f.name, "--threads", str(t)]) for t in FUZZY_THREADS]
     for r in d["find_process"]: print(row("Whole process: index and one file search", r))
-    d["grep_process"] = [one_shot(directory, t, lambda tool: ["grep", directory, ABSENT] if tool == BFFF else ["grep", directory, "--queries", g.name]) for t in THREADS]
+    d["grep_process"] = [one_shot(directory, t, lambda tool: ["grep", directory, ABSENT] + (["--threads", str(t)] if MAC else []) if tool == BFFF else ["grep", directory, "--queries", g.name]) for t in GREP_THREADS]
     for r in d["grep_process"]: print(row("Whole process: index and one grep of every file", r))
-    mem = {n: st.median(peak_mb(t, ["fuzzy", directory, "--queries", f.name, "--threads", str(THREADS[-1])], THREADS[-1]) for _ in range(5)) for n, t in (("fff", FFF), ("bfff", BFFF))}
+    most = SEARCH_POOL or THREADS[-1]
+    mem = {n: st.median(peak_mb(t, ["fuzzy", directory, "--queries", f.name, "--threads", str(most)], most, INDEX_POOL) for _ in range(5)) for n, t in (("fff", FFF), ("bfff", BFFF))}
     d["peak_mb"] = mem
-    print(f"\nPeak memory of a process that indexes and runs one file search ({THREADS[-1]} threads): fff {mem['fff']:.1f} MB, bfff {mem['bfff']:.1f} MB.\n")
+    print(f"\nPeak memory of a process that indexes and runs one file search ({f'{INDEX_POOL}+{most}' if MAC else most} threads): fff {mem['fff']:.1f} MB, bfff {mem['bfff']:.1f} MB.\n")
     os.unlink(f.name); os.unlink(g.name)
     print("### Every query\n\n| workload | query | threads | fff | bfff | speed |\n|---|---|---:|---:|---:|---:|")
     for w in WORKLOADS:
         for r in d[w[0]]:
             for q, (a, b, x) in zip(r["queries"], r["per_query"]): print(f"| {w[1]} | `{q or ' '}` | {r['threads']} | {ms(a)} | {ms(b)} | {x:.2f}x |")
-    p = d["product"] = product_mode(corpus, directory, THREADS[-1])
+    p = d["product"] = product_mode(corpus, directory, most)
     print(f"\n### Both with a content index\n\nfff's Neovim plugin and MCP server index all file contents at startup; bfff does so with `--content-index`. "
-          f"Time until ready ({p['threads']} threads): fff {ms(p['index']['fff'])}, bfff {ms(p['index']['bfff'])} (**{p['index']['ratio']:.2f}x**). "
-          f"Peak memory: fff {p['peak_mb']['fff']:.0f} MB, bfff {p['peak_mb']['bfff']:.0f} MB. First page of 50:\n\n| query | fff | bfff | speed |\n|---|---:|---:|---:|")
+          f"Time until ready ({p.get('index_threads', p['threads'])} threads): fff {ms(p['index']['fff'])}, bfff {ms(p['index']['bfff'])} (**{p['index']['ratio']:.2f}x**). "
+          f"Peak memory: fff {p['peak_mb']['fff']:.0f} MB, bfff {p['peak_mb']['bfff']:.0f} MB. First page of 50{f' ({most} search threads)' if MAC else ''}:\n\n| query | fff | bfff | speed |\n|---|---:|---:|---:|")
     for q, (a, b, x) in zip(p["queries"], p["per_query"]): print(f"| `{q}` | {ms(a)} | {ms(b)} | {x:.2f}x |")
     c = p["commands"]
     print(f"\nA whole `bfff grep` command for a word that is nowhere: {ms(c['plain'])} without an index, {ms(c['indexed'])} with one that an earlier command saved (`--indexed`, {p['saved_mb']:.1f} MB; the command that saved it took {ms(p['first_command'])}).")
@@ -189,7 +244,7 @@ print(f"Binary size, stripped: bfff {data['binary_mb']['bfff']:.2f} MB; the refe
 corpus, directory = sys.argv[1].split("=", 1)
 FFF = os.path.join(tempfile.mkdtemp(), "bfff-copy")
 shutil.copy(BFFF, FFF)
-noise = [workload(corpus, directory, t, w) for w in WORKLOADS[:4] for t in THREADS]
+noise = [workload(corpus, directory, t, w) for w in WORKLOADS[:4] for t in threads_for(w)]
 data["noise"] = [n["ratio"] for n in noise]
 print("Noise: bfff against a copy of itself, same procedure: " + ", ".join(f"{n:.2f}x" for n in data["noise"]) + ".")
 json.dump(data, open(os.environ.get("BENCH_JSON", os.path.join(HERE, "results", "bench.json")), "w"), indent=1)

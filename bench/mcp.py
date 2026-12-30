@@ -3,7 +3,7 @@ and that the tools find the same as the command line.
 
 usage: mcp.py BFFF [DIR]    DIR: a folder to compare on, besides the small one made here
 """
-import json, os, random, subprocess, sys, tempfile, threading, time
+import errno, json, os, random, subprocess, sys, tempfile, threading, time
 
 NEW = "2026-07-28"
 OLD = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -103,8 +103,12 @@ def make_tree(d):
         with open(p, "w", encoding="utf-8") as f:
             f.write(text)
     for name in [b"bad\nname\x1b.txt", b"bad\xff.txt"]:  # the second is not UTF-8 and is left out
-        with open(os.path.join(os.fsencode(d), name), "wb") as f:
-            f.write(b"oddfile \xff\xfe line\n")
+        try:
+            with open(os.path.join(os.fsencode(d), name), "wb") as f:
+                f.write(b"oddfile \xff\xfe line\n")
+        except OSError as e:
+            if e.errno != errno.EILSEQ:  # APFS refuses names that are not UTF-8
+                raise
     with open(os.path.join(d, "outside.txt"), "w") as f:
         f.write("placeholder\n")
     os.remove(os.path.join(d, "outside.txt"))

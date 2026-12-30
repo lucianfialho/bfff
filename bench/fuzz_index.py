@@ -3,8 +3,10 @@
 
 The trees have nested ignore files, repositories (plain, nested, linked worktrees, submodules,
 broken ones, Jujutsu workspaces), the user's own ignore file in every place git's configuration can name, hidden
-files, links and binary names; the current directory and the thread count vary. In every tree, a
-search that looks up sizes and times late must also find what a search of the complete index finds.
+files, links and binary names; the current directory and the thread count vary. Some trees have
+folders under Library that fff leaves out on macOS, or a root typed there in another letter case. In
+every tree, a search that looks up sizes and times late must also find what a search of the complete
+index finds.
 
     bench/fuzz_index.py FFFREF BFFF [SEED [COUNT]]
 """
@@ -43,10 +45,16 @@ def repo(d):
     open(os.path.join(g, "HEAD"), "w").write("ref: refs/heads/main\n")
     open(os.path.join(g, "config"), "w").write("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" + ("\tworktree = " + d + "\n" if link and module else ""))
     if link and not module:
-        w = g + "/worktrees/w"; os.makedirs(w); open(w + "/HEAD", "w").write("ref: refs/heads/w\n"); open(w + "/commondir", "w").write("../..\n"); open(w + "/gitdir", "w").write(d + "/.git\n")
+        w = g + "/worktrees/w"; os.makedirs(w); open(w + "/HEAD", "w").write("ref: refs/heads/w\n"); open(w + "/commondir", "w").write("../..\n"); open(w + "/gitdir", "w").write(d + (".moved" if how < 0.35 else "") + "/.git\n")  # some were moved since
         open(os.path.join(d, ".git"), "w").write("gitdir: " + w + "\n")
     if link and module: open(os.path.join(d, ".git"), "w").write("gitdir: " + rng.choice([real, os.path.relpath(real, d)]) + "\n")
     elif rng.random() < 0.6: open(os.path.join(g, "info", "exclude"), "w").write("\n".join(rng.sample(RULES, 2)) + "\n")
+def extras(dirs):
+    """What a Mac has and the trees above do not."""
+    if more.random() < 0.25:
+        under = more.choice(["Application Support", "Caches", "Containers", "Logs", "Developer", "Developer/CoreSimulator", "Fonts"])
+        d = os.path.join(more.choice(dirs), "Library", under); os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, more.choice(FILES)), "w").write("x\n")
 def index(tool, root, threads, cwd):
     p = subprocess.run([tool, "index", root], capture_output=True, cwd=cwd, env=dict({k: v for k, v in os.environ.items() if k != "XDG_CONFIG_HOME"}, HOME=home, **extra, BLOOD_THREADS=str(threads)))
     return p.stdout if p.returncode == 0 else b"exit %d: " % p.returncode + p.stderr[:300]
@@ -55,6 +63,7 @@ def search(root, cwd, threads, limit, *more):
     return p.stdout if p.returncode == 0 else b"exit %d: " % p.returncode + p.stderr[:300]
 bad = files = rows = 0; kinds = {}
 for k in range(count):
+    more = random.Random(f"{seed}/{k}")  # its own draws, so that the rest of a tree stays as it was
     base = tempfile.mkdtemp(prefix="tree"); outer = os.path.join(base, "outer"); os.mkdir(outer); fill(outer, 0)
     home = os.path.join(base, "home"); os.makedirs(home + "/.config/git")
     extra = {}; where = rng.choice(["none", "none", "default", "home", "xdg", "global", "xdgenv", "both"]); rules = "\n".join(rng.sample(RULES, rng.randrange(1, 4))) + "\n"
@@ -72,6 +81,9 @@ for k in range(count):
     if kind == "nested": repo(rng.choice(dirs[1:] or [outer]))
     if kind == "inside": repo(outer); root = rng.choice(dirs)
     cwd = rng.choice([root, root, root, base, "/", outer, rng.choice(dirs), os.path.join(home, ".config")])
+    extras(dirs)
+    other = base + root[len(base):].swapcase()
+    if sys.platform == "darwin" and more.random() < 0.3 and os.path.isdir(other): root = other
     want = index(fff, root, 1, cwd)
     for t in (1, 2, 8, 16):
         got = index(new, os.path.relpath(root, cwd) if t == 2 else root, t, cwd)

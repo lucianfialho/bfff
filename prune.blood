@@ -37,8 +37,8 @@ pub const NO_MATCH: u32 = 4294967295
 pub struct Scanner {
     priv n: u64
     priv typos: u64
-    /// The prefilter being reproduced reads 32 bytes at a time, not 64.
-    priv half_chunks: bool
+    /// Bytes the prefilter being reproduced reads at a time: 16 (NEON), 32 (AVX2) or 64.
+    priv chunk_bytes: u64
     priv usable: bool
     /// Distinct needle bytes: first letters matched in either case (lower-cased), then the rest.
     priv distinct: Vec<u8>
@@ -144,7 +144,7 @@ pub fn Scanner.new(needle: [u8], typos: u64, scoring: Scoring, lanes: Lanes) -> 
     Scanner {
         n,
         typos,
-        half_chunks: lanes.prefilter_lanes(score_fits_in_u8(n, scoring)) == 32,
+        chunk_bytes: lanes.prefilter_lanes(score_fits_in_u8(n, scoring)),
         usable: n >= 1 && n <= 64 && gain >= open + std.num.max(open, std.num.max(hump, delimiter)) && delimiter <= open && hump <= delimiter + open && open >= 1 && open >= scoring.gap_extend_penalty.to_u64() && scoring.mismatch_penalty >= scoring.gap_open_penalty && (hump == 0 || hump >= delimiter),
         tab: Vec.filled(distinct.len() * SCAN_WORDS, 0),
         distinct,
@@ -370,14 +370,16 @@ priv fn Scanner.half_mask(s: Scanner, batch: bool, chunks: u64, lane: u64, i: u6
 @inline(always)
 @overflow(wrap)
 priv fn Scanner.chunk_mask(s: Scanner, batch: bool, chunks: u64, lane: u64, i: u64, c: u64) -> u64 {
-    if s.half_chunks { return s.half_mask(batch, chunks, lane, i, c) }
+    if s.chunk_bytes == 32 { return s.half_mask(batch, chunks, lane, i, c) }
+    if s.chunk_bytes == 16 { return (s.half_mask(batch, chunks, lane, i, c / 2) >> ((c & 1) * 16)) & 0xffff }
     s.half_mask(batch, chunks, lane, i, 2 * c) | (s.half_mask(batch, chunks, lane, i, 2 * c + 1) << 32)
 }
 
 /// Whether a greedy walk over the path that gives up on a needle byte only when the rest of the
 /// path does not have it gets through with two such typos. Then the prefilter accepts: its
 /// path with one typo less is never behind. (Where the walk drops a byte, a path that is
-/// further along matched that byte, and so no later than the walk stands.)
+/// further along matched that byte, and so no later than the walk stands.) The argument does
+/// not use the chunk width.
 @overflow(wrap)
 priv fn Scanner.greedy_2_typos(s: Scanner, len: u64) -> bool {
     let all = (len + 31) / 32
@@ -408,7 +410,7 @@ priv fn Scanner.greedy_2_typos(s: Scanner, len: u64) -> bool {
 priv fn Scanner.accepts_2_typos(s: Scanner, batch: bool, wide_chunks: u64, lane: u64, len: u64) -> bool {
     if !batch && s.greedy_2_typos(len) { return true }
     let n = s.n
-    let width: u64 = if s.half_chunks { 32 } else { 64 }
+    let width = s.chunk_bytes
     let chunks = (len + width - 1) / width
     let i1: u64 = 0
     let i2: u64 = 1
