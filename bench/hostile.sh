@@ -67,8 +67,9 @@ expect "--limit 0 shows every line" 0 "1002 matching lines in 3 files" grep t ne
 expect "the largest limit" 0 "3 files indexed" find t txt --limit 18446744073709551615
 for i in $(seq 200); do echo x > t/ab_$i.txt; done
 expect "8,000 words" 0 "203 files indexed" find t "$(yes ab | head -8000 | tr '\n' ' ')"
-tree; yes ab | tr -d '\n' | head -c 8000000 > t/ab.txt
-expect "a long pattern that almost matches everywhere" 1 "0 matching lines" grep t "$(yes ab | tr -d '\n' | head -c 16000)bb"
+# (not "yes | tr | head": where SIGPIPE is ignored, as on CI runners, macOS's tr never ends)
+tree; perl -e 'print q(ab) x 4000000' > t/ab.txt
+expect "a long pattern that almost matches everywhere" 1 "0 matching lines" grep t "$(perl -e 'print q(ab) x 8000')bb"
 expect "100 KB query" 1 "3 files indexed" find t "$(head -c 100000 /dev/zero | tr '\0' a)"
 
 # a saved content index (bench/fuzz_saved.py damages them in more ways)
