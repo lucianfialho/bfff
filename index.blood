@@ -226,6 +226,19 @@ priv struct Site {
 /// The longest whole path the system opens: `PATH_MAX` without the closing NUL.
 priv fn max_path() -> u64 { if std.os.target() is .MacOs { 1023 } else { 4095 } }
 
+/// Whether bfff picks thread counts of its own: on a Mac, unless BLOOD_THREADS says how many there
+/// are. It picks much as fff does there.
+pub fn picks_threads() -> bool needs { std.sys.Env } {
+    std.os.target() is .MacOs && std.sys.Env.var_non_empty("BLOOD_THREADS") is .None
+}
+
+/// Threads to walk folders and to read every file: half of the cores on a Mac, what fff indexes
+/// with. On an M3 Pro, walking with all 11 cores took about 1.3 times as long as with 5.
+pub fn file_threads() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    let all = std.tasks.Tasks.width()
+    if picks_threads() { std.num.min(all, std.num.max(all / 2, 2)) } else { all }
+}
+
 /// A folder that waits for a worker, with the ignore rules that hold in the folder above it.
 priv struct Errand {
     path: Vec<u8>
@@ -653,7 +666,7 @@ priv fn build_index(root: str, details: Details) -> Index needs { std.sys.Fs, st
     let above = rules_above(resolved, GlobalIgnore.load())
     let top = std.os.DirFd.open_path_bytes(resolved, true) catch { std.os.Errno { code } => fail std.sys.io_of(code, root) }
     defer std.os.DirFd.close_quiet(move top)
-    let workers = std.tasks.Tasks.width()
+    let workers = file_threads()
     let hunt = Hunt {
         errands: std.sync.Channel.unbounded(),
         waiting: std.sync.Atomic.new(1),
